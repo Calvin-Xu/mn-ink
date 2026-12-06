@@ -177,6 +177,12 @@ function inkUnmountPage(ui) {
   if (ui === INK_EDIT_PAGE) INK_EDIT_PAGE = null;
   delete INK_PANES[ui.surface];
   try {
+    if (ui.trackpadPinch) {
+      ui.web.removeGestureRecognizer(ui.trackpadPinch);
+      ui.trackpadPinch.delegate = null;
+      ui.trackpadPinch.removeTargetAction(ui.pinchTarget, 'didPinch:');
+      ui.trackpadPinch = ui.pinchTarget = null;
+    }
     ui.web.stopLoading();
     ui.web.delegate = null;
     ui.web.removeFromSuperview();
@@ -263,6 +269,9 @@ function inkLayoutPage(ctx) {
   var frame = ctx.host.frame, current = INK_UI.web.frame;
   if (!current || current.x !== frame.x || current.y !== frame.y ||
       current.width !== frame.width || current.height !== frame.height) INK_UI.web.frame = frame;
+  // Native navigation and delayed PDF layout can also change the canvas
+  // transform after the immediate gesture response. Keep the page in sync.
+  if (INK_UI.viewSignature) inkSendView({ active: ctx }, false);
   if (INK_UI.macHost && INK_UI.ready) {
     var viewport = inkNativeViewport(INK_UI);
     var signature = JSON.stringify(viewport);
@@ -323,6 +332,63 @@ function inkNativeHit(ui, m) {
   }
   reply.reason = 'Over a MarginNote control';
   return reply;
+}
+
+// Catalyst can route magnification into UIKit without dispatching a WebKit
+// GestureEvent. Listen on this mounted drawing view, including its WebKit
+// descendants. Ordinary touch/pen input continues through WebKit.
+function inkInstallTrackpadPinch(ui) {
+  if (!ui.macHost || ui.trackpadPinch || typeof UIPinchGestureRecognizer === 'undefined' ||
+      typeof MNInkTrackpadTarget === 'undefined' || !ui.web.addGestureRecognizer) return;
+  try {
+    var target = MNInkTrackpadTarget.new();
+    var pinch = UIPinchGestureRecognizer.new();
+    pinch.addTargetAction(target, 'didPinch:');
+    pinch.delegate = target;
+    pinch.cancelsTouchesInView = false;
+    pinch.delaysTouchesBegan = false;
+    pinch.delaysTouchesEnded = false;
+    ui.web.addGestureRecognizer(pinch);
+    ui.pinchTarget = target; // UIGestureRecognizer does not retain its delegate.
+    ui.trackpadPinch = pinch;
+  } catch (e) { inkLog('native pinch unavailable: ' + e); }
+}
+
+function inkTrackpadPinch(gesture) {
+  var ui = [INK_PANES.doc, INK_PANES.map].filter(function (p) { return p && p.trackpadPinch === gesture; })[0];
+  if (!ui || !ui.ready) return;
+  var phase = [null, 'begin', 'move', 'end', 'cancel', 'cancel'][gesture.state];
+  if (!phase || (phase !== 'begin' && !ui.pinchPoint)) return;
+  var point = ui.pinchPoint, win = ui.web.window, scale = gesture.scale;
+  if (phase === 'begin') {
+    ui.pinchPoint = null;
+    if (!win) return;
+    var pos = gesture.locationInView(win), b = win.bounds;
+    if (!pos || !inkNativeHit(ui, { u: (pos.x - b.x) / b.width, v: (pos.y - b.y) / b.height,
+          w: b.width, h: b.height }).ok) return;
+  }
+  if (phase !== 'cancel') {
+    var focused = inkApp().focusWindow;
+    if (typeof focused === 'function') focused = focused.call(inkApp());
+    if (!win || (focused && focused !== win) || win.isKeyWindow === false || win.keyWindow === false) {
+      if (phase === 'begin') return;
+      phase = 'cancel';
+    }
+  }
+  if (phase === 'begin' || phase === 'move') {
+    var input = inkInputView(ui), r = input && input.bounds, pt = input && gesture.locationInView(input);
+    if (!pt || !r || !(r.width > 0 && r.height > 0) || !Number.isFinite(pt.x) || !Number.isFinite(pt.y) ||
+        !(scale > 0 && Number.isFinite(scale))) {
+      if (phase === 'begin') return;
+      phase = 'cancel';
+    } else point = { u: (pt.x - r.x) / r.width, v: (pt.y - r.y) / r.height, scale: scale };
+  }
+  if (!point) return;
+  ui.pinchPoint = phase === 'begin' || phase === 'move' ? point : null;
+  inkWithPage(ui, function () {
+    inkCall('trackpadPinch', { phase: phase, u: point.u, v: point.v,
+      scale: scale > 0 && Number.isFinite(scale) ? scale : point.scale, t: Date.now() });
+  });
 }
 
 // MN5's floating header and tool capsule, including their grab handles, occupy
@@ -418,14 +484,22 @@ function inkPushCards(views, force) {
 }
 
 function inkViewInfo(views) {
-  var v = inkSurfView(views.active);
-  if (views.active.kind === 'map') {
-    v.minZ = views.active.scroll.minimumZoomScale;
-    v.maxZ = views.active.scroll.maximumZoomScale;
-  } else {
-    v.minZ = v.maxZ = v.z; // PDF zoom stays with MarginNote's own gestures
-  }
+  var ctx = views.active, v = inkSurfView(ctx), sv = ctx.scroll;
+  // The canvas-to-WebKit transform can include a scale imposed by the
+  // containing view. UIScrollView's zoom limits use its own coordinate space.
+  var factor = v.z / sv.zoomScale;
+  if (Number.isFinite(factor) && factor > 0 && sv.minimumZoomScale > 0 && sv.maximumZoomScale >= sv.minimumZoomScale) {
+    v.minZ = sv.minimumZoomScale * factor;
+    v.maxZ = sv.maximumZoomScale * factor;
+  } else v.minZ = v.maxZ = v.z;
   return v;
+}
+
+function inkSendView(views, force) {
+  var view = inkViewInfo(views), signature = JSON.stringify(view);
+  if (!force && signature === INK_UI.viewSignature) return;
+  INK_UI.viewSignature = signature;
+  inkCall('setView', view);
 }
 
 function inkHandleMsg(views, m) {
@@ -435,12 +509,16 @@ function inkHandleMsg(views, m) {
       INK_UI.cardsSignature = cards.join(',');
       var viewport = inkNativeViewport(INK_UI);
       INK_UI.ready = true;
+      inkInstallTrackpadPinch(INK_UI);
       INK_UI.viewportSignature = JSON.stringify(viewport);
+      var initialView = inkViewInfo(views);
+      INK_UI.viewSignature = JSON.stringify(initialView);
       inkCall('init', {
-        prefs: inkLoadPrefs(), view: inkViewInfo(views), state: inkHistoryState(), nodes: inkSnapNodes(views),
+        prefs: inkLoadPrefs(), view: initialView, state: inkHistoryState(), nodes: inkSnapNodes(views),
         showToolbar: INK_UI === INK_TOOLBAR, pairedPanes: !!INK_UI.paired, surface: INK_UI.surface, surfaces: { map: !!views.map, doc: !!views.doc }, clip: !!(INK_CLIP && INK_CLIP.length),
         storage: INK_STORE && INK_STORE.file ? 'file' : 'notebook', version: INK_VERSION, layers: inkLayersInfo(),
-        cards: cards, macHost: INK_UI.macHost, nativeViewport: viewport, tabletDiagnostics: INK_UI.tabletDiagnostics,
+        cards: cards, macHost: INK_UI.macHost, nativePinch: !!INK_UI.trackpadPinch,
+        nativeViewport: viewport, tabletDiagnostics: INK_UI.tabletDiagnostics,
         toolbarInsets: INK_UI.macCapsule ? inkToolbarInsets(INK_UI.web) : null
       });
       INK_UI.toolbarContext = null;
@@ -505,8 +583,8 @@ function inkHandleMsg(views, m) {
       break;
     case 'view':
       inkApplyView(views, m);
-      inkCall('setView', inkSurfView(views.active));
       if (views.active.kind === 'doc') inkSync(INK_UI.addon); // newly visible pages
+      inkSendView(views, true); // Correct WebKit's prediction even at a native scroll/zoom limit.
       break;
     case 'paneContact':
       INK_EDIT_PAGE = INK_UI;
@@ -662,28 +740,38 @@ function inkHandleMsg(views, m) {
 
 // Pan / pinch forwarded from the page. m: { dx, dy, s, cx, cy } in screen units.
 function inkApplyView(views, m) {
-  var ctx = views.active;
+  var ctx = views.active, sv = ctx.scroll, off = sv.contentOffset;
+  var dx = Number.isFinite(m.dx) ? m.dx : 0, dy = Number.isFinite(m.dy) ? m.dy : 0;
+  if (Number.isFinite(m.s) && m.s > 0 && m.s !== 1 && Number.isFinite(m.cx) && Number.isFinite(m.cy) &&
+      sv.zoomScale > 0 && sv.minimumZoomScale > 0 && sv.maximumZoomScale > sv.minimumZoomScale) {
+    var nz = Math.max(sv.minimumZoomScale, Math.min(sv.maximumZoomScale, sv.zoomScale * m.s));
+    if (nz !== sv.zoomScale) {
+      var anchor = inkToCanvas(inkSurfView(ctx), m.cx, m.cy);
+      sv.setZoomScaleAnimated(nz, false);
+      var projected = inkToScreen(inkSurfView(ctx), anchor[0], anchor[1]);
+      off = sv.contentOffset;
+      dx -= projected[0] - m.cx;
+      dy -= projected[1] - m.cy;
+    }
+  }
+  if (!dx && !dy) return;
+  // Movement is reported in WebKit points; contentOffset is in scroll-view
+  // points. Translation between these spaces does not affect a displacement.
+  var input = inkInputView(INK_UI) || ctx.host;
+  if (input && input.convertRectToView) {
+    var unit = input.convertRectToView({ x: 0, y: 0, width: 1, height: 1 }, sv);
+    if (unit && unit.width > 0 && unit.height > 0) {
+      dx *= unit.width;
+      dy *= unit.height;
+    }
+  }
+  var x = off.x - dx, y = off.y - dy;
   if (ctx.kind === 'doc') {
-    // MbUIBookScrollView is a UIScrollView; pan it, clamped to its content.
-    var sv = ctx.scroll;
-    var off = sv.contentOffset;
-    var maxY = Math.max(0, ctx.canvas.frame.height - sv.bounds.height);
-    var maxX = Math.max(0, ctx.canvas.frame.width - sv.bounds.width);
-    sv.setContentOffsetAnimated({
-      x: Math.max(0, Math.min(maxX, off.x - (m.dx || 0))),
-      y: Math.max(0, Math.min(maxY, off.y - (m.dy || 0)))
-    }, false);
-    return;
+    var size = sv.contentSize || ctx.canvas.frame, b = sv.bounds;
+    var inset = sv.adjustedContentInset || sv.contentInset || {};
+    var left = inset.left || 0, top = inset.top || 0;
+    if (dx) x = Math.max(-left, Math.min(size.width - b.width + (inset.right || 0), x));
+    if (dy) y = Math.max(-top, Math.min(size.height - b.height + (inset.bottom || 0), y));
   }
-  var msv = ctx.scroll;
-  var moff = msv.contentOffset;
-  var z = msv.zoomScale;
-  if (m.s && m.s !== 1) {
-    var nz = Math.max(msv.minimumZoomScale, Math.min(msv.maximumZoomScale, z * m.s));
-    var anchor = inkToCanvas(inkSurfView(ctx), m.cx, m.cy);
-    msv.setZoomScaleAnimated(nz, false);
-    var projected = inkToScreen(inkSurfView(ctx), anchor[0], anchor[1]);
-    moff = { x: msv.contentOffset.x + projected[0] - m.cx, y: msv.contentOffset.y + projected[1] - m.cy };
-  }
-  msv.setContentOffsetAnimated({ x: moff.x - (m.dx || 0), y: moff.y - (m.dy || 0) }, false);
+  sv.setContentOffsetAnimated({ x: x, y: y }, false);
 }

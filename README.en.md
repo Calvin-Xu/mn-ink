@@ -56,7 +56,7 @@ Ink is vector, drawn straight into MarginNote's own mind map canvas and PDF cont
 - Handwriting made with MarginNote's own pen is PencilKit ink that add-ons cannot read; MN Ink's eraser and lasso do not touch it.
 - The storage note shows up in MarginNote's **AI chat history** as "✒️ MN Ink 手写笔迹存储（请勿删除）". If deleted, ⌘Z restores it and the add-on rebuilds it from memory.
 - A notebook with no hidden note at all (never used AI chat or handwriting) keeps ink in a local file first and moves it into the notebook later.
-- PDFs: vertical scroll mode only; zoom PDFs with MarginNote's own gestures.
+- PDF inking supports the vertical scrolling layout. Pinch over the PDF to zoom it while drawing mode is open.
 - Relies on MarginNote's undocumented view hierarchy (tested on 4.4.6).
 
 ## 🛠 Development

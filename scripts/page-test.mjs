@@ -39,7 +39,7 @@ const harness = `<script>
   function fakeAddon(batch) {
     batch.msgs.forEach(function (m) {
       __sent.push(m);
-      if (m.t === 'ready') ink.init({ prefs: null, view: { ox: 100, oy: 50, z: z, minZ: 0.01, maxZ: 2 }, state: { canUndo: false, canRedo: false }, nodes: [400, 300], surface: 'map', surfaces: { map: true, doc: true }, clip: false, storage: 'notebook' });
+      if (m.t === 'ready') ink.init({ prefs: null, nativePinch: true, view: { ox: 100, oy: 50, z: z, minZ: 0.01, maxZ: 2 }, state: { canUndo: false, canRedo: false }, nodes: [400, 300], surface: 'map', surfaces: { map: true, doc: true }, clip: false, storage: 'notebook' });
       if (m.t === 'view') ink.setView({ ox: view.ox, oy: view.oy, z: view.z });
       if (m.t === 'stroke') ink.committed({ lid: m.lid, ok: true, state: { canUndo: true, canRedo: false } });
       if (m.t === 'lasso') ink.lassoResult(m.poly.length === 8 && m.poly[0] > 280 ? SEL : { n: 1, x: 100, y: 100, w: 100, h: 80, shape: { id: 'S1', closed: true, pts: [100, 100, 200, 100, 200, 180, 100, 180], color: '#d7262b', width: 2, alpha: 1, dash: false } });
@@ -92,6 +92,107 @@ const harness = `<script>
     run();
     return;
   }
+  // Exercise the three OS paths over the actual canvas. Run without host acks
+  // between events so consecutive transforms are coalesced in the real channel.
+  var beforeZoom, zoomStart, predictedPoint;
+  function webGesture(target, type, x, y, scale) {
+    var event = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: x, clientY: y, scale: scale });
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+  later(60, function () {
+    beforeZoom = Object.assign({}, view);
+    ink.setView({ ox: 0, oy: 0, z: 1, minZ: 0.25, maxZ: 8 });
+    zoomStart = __sent.length;
+    function wheel(delta, mod, unit) {
+      var opts = { bubbles: true, cancelable: true, clientX: 100, clientY: 150, deltaY: delta, deltaMode: unit || 0 };
+      opts[mod] = true;
+      cv.dispatchEvent(new WheelEvent('wheel', opts));
+    }
+    wheel(-1, 'altKey', 1);
+    out.optionWheel = Math.abs(view.z - Math.exp(16 / 120)) < 0.00001;
+    var z0 = view.z, at = [view.ox / z0, (view.oy + 200) / z0];
+    webGesture(cv, 'gesturestart', 0, 200, 1);
+    webGesture(cv, 'gesturechange', 0, 200, 1.5);
+    wheel(-80, 'ctrlKey'); // a second representation of the same active pinch
+    webGesture(cv, 'gestureend', 0, 200, 1.5);
+    out.webPinch = Math.abs(view.z / z0 - 1.5) < 0.00001 && Math.abs(toScreen(at[0], at[1])[0]) < 0.00001;
+    z0 = view.z;
+    var button = toolBtn('settings');
+    out.controlPinch = !webGesture(button, 'gesturestart', 100, 200, 1);
+    webGesture(button, 'gesturechange', 100, 200, 2);
+    webGesture(button, 'gestureend', 100, 200, 2);
+    out.controlPinch = out.controlPinch && view.z === z0;
+  });
+  later(60, function () {
+    var z0 = view.z;
+    function touch(type, id, x) {
+      cv.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerType: 'touch', pointerId: id, clientX: x, clientY: 350 }));
+    }
+    var finger = [(view.ox + 100) / view.z, (view.oy + 350) / view.z];
+    touch('pointerdown', 71, 100);
+    touch('pointerdown', 72, 180);
+    webGesture(cv, 'gesturestart', 140, 350, 1);
+    touch('pointermove', 71, 80);
+    webGesture(cv, 'gesturechange', 130, 350, 1.25);
+    touch('pointermove', 72, 220);
+    webGesture(cv, 'gestureend', 150, 350, 1.75);
+    touch('pointerup', 71, 80);
+    touch('pointerup', 72, 220);
+    out.touchPinch = Math.abs(view.z / z0 - 1.75) < 0.00001 && Math.abs(toScreen(finger[0], finger[1])[0] - 80) < 0.00001;
+    z0 = view.z;
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '-', metaKey: true, bubbles: true, cancelable: true }));
+    out.keyZoom = Math.abs(view.z / z0 - 0.8) < 0.00001;
+    z0 = view.z;
+    ev('pointerdown', 180, 320, 'pen', 0.4);
+    cv.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, ctrlKey: true, bubbles: true, cancelable: true }));
+    out.inkZoomGuard = view.z === z0;
+    ev('pointercancel', 180, 320, 'pen', 0);
+    predictedPoint = toScreen(80, 15);
+  });
+  later(60, function () {
+    var p = [80, 15];
+    __sent.slice(zoomStart).filter(function (m) { return m.t === 'view'; }).forEach(function (m) {
+      p = [(p[0] - m.cx) * m.s + m.cx + m.dx, (p[1] - m.cy) * m.s + m.cy + m.dy];
+    });
+    out.zoomDelivery = Math.hypot(p[0] - predictedPoint[0], p[1] - predictedPoint[1]) < 0.001;
+    ink.setView(beforeZoom);
+  });
+  function nativeGesture(phase, scale, x, y, time) {
+    ink.trackpadPinch({ phase: phase, scale: scale, u: x / W, v: y / H, t: time });
+  }
+  later(60, function () {
+    var x = W / 3, y = H / 2, t = Date.now(), initial = Object.assign({}, view);
+    var anchor = [(x + view.ox) / view.z, (y + view.oy) / view.z];
+    webGesture(cv, 'gesturestart', x, y, 1); // WebKit reports only begin until later
+    nativeGesture('begin', 1, x, y, t);
+    nativeGesture('move', 1.25, x, y, t + 2);
+    webGesture(cv, 'gesturechange', x, y, 1.25);
+    nativeGesture('end', 1.5, x, y, t + 4); // a final sample on lift
+    webGesture(cv, 'gesturechange', x, y, 1.5);
+    webGesture(cv, 'gestureend', x, y, 1.5);
+    out.nativePinch = Math.abs(view.z / initial.z - 1.5) < 0.00001 &&
+      Math.hypot(toScreen(anchor[0], anchor[1])[0] - x, toScreen(anchor[0], anchor[1])[1] - y) < 0.00001;
+  });
+  later(60, function () {
+    var x = W / 3, y = H / 2, t = Date.now(), initialZ = view.z;
+    webGesture(cv, 'gesturestart', x, y, 1);
+    webGesture(cv, 'gesturechange', x, y, 1.2);
+    webGesture(cv, 'gestureend', x, y, 1.2);
+    // Host -> WebKit delivery can occur after the entire DOM gesture.
+    nativeGesture('begin', 1, x, y, t);
+    nativeGesture('move', 1.2, x, y, t + 2);
+    nativeGesture('end', 1.2, x, y, t + 3);
+    out.lateNativePinch = Math.abs(view.z / initialZ - 1.2) < 0.00001;
+  });
+  later(60, function () {
+    var b = toolBtn('settings').getBoundingClientRect(), x = b.x + b.width / 2, y = b.y + b.height / 2, initialZ = view.z;
+    nativeGesture('begin', 1, x, y, Date.now());
+    nativeGesture('move', 1.4, x, y, Date.now());
+    nativeGesture('end', 1.4, x, y, Date.now());
+    out.nativeControl = view.z === initialZ;
+    ink.setView(beforeZoom);
+  });
   // 1. plain pen stroke with pressure
   // In a narrow MN5 pane the tool strip scrolls horizontally; Done and the
   // placement grip remain reachable, and open menus clear both native edges.
@@ -555,6 +656,10 @@ if (shot) {
   const result = JSON.parse(txt);
   assert.deepEqual(result.errors, []);
   if (scenario === 'full') {
+    for (const key of ['optionWheel', 'webPinch', 'controlPinch', 'touchPinch', 'keyZoom', 'inkZoomGuard', 'zoomDelivery',
+      'nativePinch', 'lateNativePinch', 'nativeControl']) {
+      assert.equal(result[key], true, key);
+    }
     assert.equal(result.bottomLayout, true);
     assert.equal(result.topLayout, true);
     for (const key of ['verticalDock', 'penScroll', 'verticalMenu', 'dragPersisted', 'leftDockMenu', 'dockChoice',

@@ -359,7 +359,11 @@ function send(m) {
   }
   var last = queue[queue.length - 1];
   if (last && last.t === m.t && m.t === 'view') {
-    last.dx += m.dx; last.dy += m.dy; last.s *= m.s; last.cx = m.cx; last.cy = m.cy;
+    // Compose screen transforms around the final anchor. A later pinch
+    // also scales the pan and anchor displacement accumulated before it.
+    last.dx = m.s * (last.dx + (1 - last.s) * (last.cx - m.cx)) + m.dx;
+    last.dy = m.s * (last.dy + (1 - last.s) * (last.cy - m.cy)) + m.dy;
+    last.s *= m.s; last.cx = m.cx; last.cy = m.cy;
   } else if (last && last.t === m.t && (m.t === 'move' || m.t === 'xform')) {
     queue[queue.length - 1] = m;
   } else {
@@ -393,8 +397,12 @@ function viewPending() {
 
 // Pan / zoom: predict locally (the grid moves at once), the add-on confirms.
 function sendView(dx, dy, s, cx, cy) {
+  if (leavingPage || !Number.isFinite(s) || s <= 0) return;
   var z = view.z;
   var nz = Math.max(view.minZ, Math.min(view.maxZ, z * s));
+  if (nz === z && !dx && !dy) return;
+  // A dot waiting for the double-tap timer still uses the old coordinates.
+  flushHeldTap();
   var ox = view.ox, oy = view.oy;
   if (nz !== z) {
     var px = (cx + ox) / z, py = (cy + oy) / z;
@@ -413,6 +421,8 @@ function applyServerView() {
   view.ox = serverView.ox;
   view.oy = serverView.oy;
   view.z = serverView.z;
+  if (serverView.minZ > 0) view.minZ = serverView.minZ;
+  if (serverView.maxZ > 0) view.maxZ = serverView.maxZ;
   serverView = null;
   drawGrid();
 }
@@ -853,6 +863,8 @@ function isPalm(e) {
 
 // The pen came down: every finger on the screen now is a palm.
 function rejectTouches() {
+  if (touchPinch && pinchOwner === touchPinch) touchPinch.end = Date.now();
+  touchPinch = null;
   touches.forEach(function (_, id) { palms.add(id); });
   touches.clear();
   gest = null;
@@ -1055,9 +1067,12 @@ function canvasDown(e) {
   }
   var x = e.clientX, y = e.clientY;
   if (e.pointerType === 'touch' && input.source !== 'native') {
-    if (penId !== null || isPalm(e)) { palms.add(e.pointerId); return; } // palm while / right after writing
+    if (penId !== null || isPalm(e) || (pinchOwner && pinchOwner.source !== 'touch' && pinchOwner.end == null)) {
+      palms.add(e.pointerId); return;
+    }
     possibleTabletTouch = e.isPrimary && !touches.size && window.mnTabletDispatchEvent ? e : null;
     touches.set(e.pointerId, [x, y]);
+    if (touches.size === 2) touchPinch = { source: 'touch', start: eventTime(e) };
     var tnow = performance.now();
     if (!tapInfo) tapInfo = { t: tnow, max: 0, moved: false, x: x, y: y, last: tnow };
     tapInfo.max = Math.max(tapInfo.max, touches.size);
@@ -1074,6 +1089,8 @@ function canvasDown(e) {
 onCanvasPointer('pointerdown', canvasDown);
 
 function beginDrawingContact(e, input) {
+  if (pinches.web) pinches.web.blocked = true;
+  if (pinches.native) pinches.native.blocked = true;
   var x = e.clientX, y = e.clientY;
   possibleTabletTouch = null;
   if (penId !== null) endPointer({pointerId: penId, pointerType: 'pen'}, !hoverLiftTimer);
@@ -1131,9 +1148,10 @@ function canvasMove(e, coalesced, forecast) {
       schedule();
       return;
     }
-    if (gest && ng && ng.n === gest.n && tapInfo && tapInfo.moved) {
+    if (gest && ng && ng.n === gest.n && tapInfo && tapInfo.moved &&
+        (!touchPinch || ownsPinch(touchPinch, eventTime(e)))) {
       if (sel) clearSelection(true);
-      sendView(ng.cx - gest.cx, ng.cy - gest.cy, ng.n > 1 && gest.d > 0 ? ng.d / gest.d : 1, ng.cx, ng.cy);
+      sendView(ng.cx - gest.cx, ng.cy - gest.cy, ng.n > 1 && gest.d > 0 ? ng.d / gest.d : 1, gest.cx, gest.cy);
     }
     gest = ng;
     return;
@@ -1189,6 +1207,10 @@ function endTouch(e, cancelled) {
   if (palms.delete(e.pointerId)) return;
   if (!touches.has(e.pointerId)) return;
   touches.delete(e.pointerId);
+  if (touchPinch && touches.size < 2) {
+    if (pinchOwner === touchPinch) touchPinch.end = eventTime(e);
+    touchPinch = null;
+  }
   // The system cancels touches it decides are a palm: never a tap.
   if (cancelled && tapInfo) tapInfo.moved = true;
   gest = gestureInfo();
@@ -1269,27 +1291,111 @@ cv.addEventListener('dblclick', function (e) {
   if (prefs.tool === 'hand' && prefs.doubleTapFocus && surface === 'map') send({ t: 'tapCard', x: e.clientX, y: e.clientY });
 });
 
-// Trackpad (Mac): two-finger scroll pans, pinch zooms.
-cv.addEventListener('wheel', function (e) {
-  e.preventDefault();
+// A direct two-finger pinch uses the touch pointers above. Mac trackpads can
+// deliver a WebKit gesture or a modified wheel instead.
+var nativePinchEnabled = false, pinches = { web: null, native: null }, pinchOwner = null, touchPinch = null;
+function eventTime(e) {
+  var t = e.timeStamp > 1e12 ? e.timeStamp : performance.timeOrigin + e.timeStamp;
+  return Number.isFinite(t) ? t : Date.now();
+}
+function gesturePoint(e) {
+  return { x: Number.isFinite(e.clientX) ? e.clientX : W / 2, y: Number.isFinite(e.clientY) ? e.clientY : H / 2 };
+}
+function ownsPinch(p, time) {
+  if (p.blocked) return false;
+  // Native recognizer callbacks cross the JS bridge. A duplicate can arrive
+  // after the DOM gesture already ended. Both clocks use epoch milliseconds.
+  if (pinchOwner && pinchOwner.source !== p.source && (pinchOwner.end == null ||
+      (p.start <= pinchOwner.end && time >= pinchOwner.start))) {
+    p.blocked = true;
+    return false;
+  }
+  pinchOwner = p;
+  return true;
+}
+function startPinch(source, p, t, canvasHit) {
+  var previous = pinches[source];
+  if (previous && pinchOwner === previous) previous.end = t;
+  pinches[source] = { source: source, start: t, scale: 1, point: p, onCanvas: canvasHit,
+    blocked: !canvasHit || !!(popover || touches.size || palms.size || penId !== null || leavingPage || document.hidden) };
+}
+function changePinch(source, p, scale, t) {
+  var pinch = pinches[source];
+  if (!pinch || pinch.blocked || !Number.isFinite(scale) || scale <= 0) return;
+  if (penId !== null || touches.size || p.x < 0 || p.y < 0 || p.x >= W || p.y >= H) { pinch.blocked = true; return; }
+  // Claim on the first scale change. Some Catalyst configurations send a DOM
+  // gesturestart without any magnification, then deliver the native pinch.
+  if (pinchOwner !== pinch && scale === 1) return;
+  if (!ownsPinch(pinch, t) || !prepareNavigation()) return;
+  var prev = pinch.point;
+  sendView(p.x - prev.x, p.y - prev.y, scale / pinch.scale, prev.x, prev.y);
+  pinch.scale = scale;
+  pinch.point = p;
+}
+function endPinch(source, t) {
+  var pinch = pinches[source];
+  if (pinch && pinchOwner === pinch) pinch.end = t;
+  pinches[source] = null;
+}
+function prepareNavigation() {
+  if (leavingPage || penId !== null || document.hidden) return false;
   hidePaste();
   if (sel) clearSelection(true);
-  if (e.ctrlKey) sendView(0, 0, Math.exp(-e.deltaY / 120), e.clientX, e.clientY);
-  else sendView(-e.deltaX, -e.deltaY, 1, e.clientX, e.clientY);
-}, { passive: false });
-var gestureScale = 1;
-document.addEventListener('gesturestart', function (e) { e.preventDefault(); gestureScale = 1; });
-document.addEventListener('gesturechange', function (e) {
+  return true;
+}
+cv.addEventListener('wheel', function (e) {
   e.preventDefault();
-  sendView(0, 0, e.scale / gestureScale, e.clientX || W / 2, e.clientY || H / 2);
-  gestureScale = e.scale;
-});
+  if (touches.size || palms.size || !prepareNavigation()) return;
+  var unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? H : 1;
+  if (e.ctrlKey || e.altKey || e.metaKey) {
+    if (e.ctrlKey && !e.altKey && !e.metaKey) {
+      // Chromium and some tablet drivers encode the trackpad pinch as a
+      // series of Ctrl-wheel events without explicit begin/end phases.
+      var t = eventTime(e), wheel = { source: 'wheel', start: t, end: t + 50 };
+      if (pinchOwner && pinchOwner.source === 'wheel' && t <= pinchOwner.end) wheel.start = pinchOwner.start;
+      if (!ownsPinch(wheel, t)) return;
+    } else if (pinchOwner && pinchOwner.end == null) return;
+    sendView(0, 0, Math.exp(-e.deltaY * unit / 120), e.clientX, e.clientY);
+  } else if (!pinchOwner || pinchOwner.end != null) sendView(-e.deltaX * unit, -e.deltaY * unit, 1, e.clientX, e.clientY);
+}, { passive: false });
+document.addEventListener('gesturestart', function (e) {
+  var p = gesturePoint(e);
+  var canvasHit = e.target === cv || ((e.target === document || e.target === document.body) && document.elementFromPoint(p.x, p.y) === cv);
+  startPinch('web', p, eventTime(e), canvasHit);
+  if (canvasHit) e.preventDefault();
+}, { passive: false });
+document.addEventListener('gesturechange', function (e) {
+  if (!pinches.web || !pinches.web.onCanvas) return;
+  e.preventDefault();
+  changePinch('web', gesturePoint(e), e.scale, eventTime(e));
+}, { passive: false });
+document.addEventListener('gestureend', function (e) {
+  if (pinches.web && pinches.web.onCanvas) e.preventDefault();
+  endPinch('web', eventTime(e));
+}, { passive: false });
+function trackpadPinch(m) {
+  if (!nativePinchEnabled || !m) return;
+  var t = Number.isFinite(m.t) ? m.t : Date.now();
+  var p = { x: m.u * W, y: m.v * H };
+  var hasPoint = Number.isFinite(p.x) && Number.isFinite(p.y);
+  if (m.phase === 'begin') {
+    startPinch('native', p, t, hasPoint && document.elementFromPoint(p.x, p.y) === cv);
+  } else {
+    if (hasPoint && (m.phase === 'move' || m.phase === 'end')) changePinch('native', p, m.scale, t);
+    if (m.phase === 'end' || m.phase === 'cancel') endPinch('native', t);
+  }
+}
+window.addEventListener('blur', function () { pinches.web = pinches.native = pinchOwner = null; });
 
 document.addEventListener('keydown', function (e) {
   if (e.target && e.target.tagName === 'INPUT') return;
   var k = e.key.toLowerCase();
   var cmd = e.metaKey || e.ctrlKey;
-  if (cmd && k === 'z') { e.preventDefault(); send({ t: e.shiftKey ? 'redo' : 'undo' }); }
+  if (cmd && !e.altKey && ['+', '=', '-'].indexOf(k) >= 0) {
+    if (e.target !== document && e.target !== document.body && e.target !== cv) return;
+    e.preventDefault();
+    if (prepareNavigation()) sendView(0, 0, k === '-' ? 0.8 : 1.25, W / 2, H / 2);
+  } else if (cmd && k === 'z') { e.preventDefault(); send({ t: e.shiftKey ? 'redo' : 'undo' }); }
   else if (cmd && k === 'd' && sel) { e.preventDefault(); send({ t: 'duplicate' }); }
   else if (cmd && k === 'c' && sel) { e.preventDefault(); send({ t: 'copy' }); }
   else if (cmd && k === 'x' && sel) { e.preventDefault(); send({ t: 'cut' }); }
@@ -2669,13 +2775,12 @@ window.ink = {
   },
   init: function (o) {
     merge(o.prefs);
+    nativePinchEnabled = !!o.nativePinch;
     nativeViewport = o.nativeViewport || null;
     macToolbar = !!o.macHost;
     setToolbarInsets(o.toolbarInsets);
     setTabletDiagnostics(o.tabletDiagnostics);
     if (o.view) {
-      view.minZ = o.view.minZ || view.minZ;
-      view.maxZ = o.view.maxZ || view.maxZ;
       serverView = o.view;
       applyServerView();
     }
@@ -2733,6 +2838,7 @@ window.ink = {
     drawGrid();
     schedule();
   },
+  trackpadPinch: trackpadPinch,
   nativeViewport: function (r) { nativeViewport = r; },
   nativeHit: function (o) {
     if (o && o.viewport) nativeViewport = o.viewport;

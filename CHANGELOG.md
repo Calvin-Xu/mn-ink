@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.11 — 2026-12-06 · macOS tablet fork
+
+- Zoom the PDF or mind map under the pointer while MN Ink is open. The reader uses its own zoom limits and keeps the content under the pinch in place. Two-finger scrolling still pans.
+
 ## v0.5.10 — 2026-12-06 · macOS tablet fork
 
 - One shared toolbar stays in the right-hand pane while you write in either pane. When only one pane is visible, it hosts the toolbar.

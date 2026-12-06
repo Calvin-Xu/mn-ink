@@ -30,3 +30,14 @@ if (typeof MNInkWebBridge === 'undefined') {
     }
   });
 }
+
+if (typeof UIPinchGestureRecognizer !== 'undefined' && typeof MNInkTrackpadTarget === 'undefined') {
+  var MNInkTrackpadTarget = JSB.defineClass('MNInkTrackpadTarget : NSObject <UIGestureRecognizerDelegate>', {
+    didPinch: function (gesture) {
+      inkSafe(function () { inkTrackpadPinch(gesture); });
+    },
+    gestureRecognizerShouldRecognizeSimultaneouslyWithGestureRecognizer: function (gesture, other) {
+      return true;
+    }
+  });
+}
