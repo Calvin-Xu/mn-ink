@@ -11,6 +11,8 @@
 
 <p align="center"><b>简体中文</b> · <a href="README.en.md">English</a></p>
 
+**macOS 数位板支持。** 本分支为 XPPen 数位笔添加了压感和笔尾橡皮擦支持。请参阅[安装与测试指南（英文）](native/macos/README.md)，在本机生成配套的插件和菜单栏应用。
+
 ---
 
 **MN Ink** 是一个 MarginNote 4 插件：把 Notability / GoodNotes 那样的书写体验带进 MarginNote——压感笔刷、画完按住自动规整图形、根号自动整齐、GoodNotes 式套索、局部橡皮擦、格子纸、激光笔，**脑图和 PDF 页面都能写**。

@@ -1,6 +1,7 @@
 // Drive the drawing page in headless Chrome with synthetic pointer events and a
 // fake add-on, then check the messages it sent. Usage: node scripts/page-test.mjs [--shot out.png]
 import { spawn } from 'node:child_process';
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -201,6 +202,118 @@ const harness = `<script>
     out.hexApplied = activeSlot().color;
     out.surfaceSwitch = !!document.querySelector('.surf');
   });
+  // A tablet may reach WebKit as a pen or as a mouse supplemented by the
+  // native bridge. Inspect the actual stored stroke messages in both cases.
+  later(70, function () {
+    closePopover();
+    setTool('pen1');
+    prefs.scribbleErase = false;
+    prefs.eraserReturn = true;
+    prevTool = 'marker1';
+    out.tabletStart = __sent.length;
+    var lookup = window.mnTabletSampleForEvent, dispatch = window.mnTabletDispatchEvent;
+    var queue = [], phase = 'dom';
+    window.mnTabletDispatchEvent = function (_, deliver) { queue.push(deliver); };
+    window.mnTabletSampleForEvent = function (e) {
+      if (phase === 'inverted') return { pressure: 0.7, contact: true, eraser: true };
+      if (phase === 'late' && e.type === 'pointermove') return { pressure: 0.7, contact: true, eraser: true };
+      if (phase === 'native') return { pressure: (e.clientX - 100) / 100, contact: true, eraser: false };
+      if (phase === 'hover') return { pressure: 0, contact: false, eraser: true };
+      return null;
+    };
+    function line(kind, invButton, mask) {
+      [[110, 'pointerdown'], [140, 'pointermove'], [190, 'pointermove'], [190, 'pointerup']].forEach(function (point) {
+        cv.dispatchEvent(new PointerEvent(point[1], {
+          pointerId: 82, pointerType: kind, clientX: point[0], clientY: 280,
+          pressure: kind === 'mouse' ? 0.5 : (point[0] - 100) / 100,
+          button: point[1] === 'pointermove' ? -1 : invButton,
+          buttons: point[1] === 'pointerup' ? 0 : mask, bubbles: true
+        }));
+      });
+      queue.splice(0).forEach(function (deliver) { deliver(); });
+    }
+    prefs.tabletDiagnostics = true;
+    line('pen', 0, 1);
+    line('pen', 5, 1);  // changed button only
+    line('pen', 0, 32); // pressed-buttons mask only
+    phase = 'native';
+    line('mouse', 0, 1);
+    out.tabletReadout = tabletReadout.textContent;
+    phase = 'inverted';
+    line('mouse', 0, 1);
+    phase = 'late';
+    line('mouse', 0, 1);
+    phase = 'hover'; // stale native hover must not turn a mouse into an eraser
+    line('mouse', 0, 1);
+    out.afterInvert = prefs.tool;
+    prefs.tabletDiagnostics = false;
+    window.mnTabletSampleForEvent = lookup;
+    window.mnTabletDispatchEvent = dispatch;
+  });
+  later(120, function () {
+    var msgs = __sent.slice(out.tabletStart);
+    out.tabletErases = msgs.filter(function (m) { return m.t === 'eraseEnd'; }).length;
+    out.tabletStrokes = msgs.filter(function (m) { return m.t === 'stroke'; }).map(function (m) {
+      return { sim: m.sim, p: m.pts.filter(function (_, i) { return i % 3 === 2; }) };
+    });
+  });
+  later(60, function () {
+    var lookup = window.mnTabletSampleForEvent, dispatch = window.mnTabletDispatchEvent;
+    out.cancelStart = __sent.length;
+    var queued = [], defer = false, inverted = true;
+    window.mnTabletDispatchEvent = function (_, cb) { if (defer) queued.push(cb); else cb(); };
+    window.mnTabletSampleForEvent = function () { return { pressure: 0.6, eraser: inverted, contact: true }; };
+    function event(type, x, buttons) {
+      cv.dispatchEvent(new PointerEvent(type, { pointerId: 95, pointerType: 'mouse', clientX: x, clientY: 420,
+        button: 0, buttons: buttons, pressure: 0.5, bubbles: true }));
+    }
+    event('pointerdown', 100, 1);
+    event('pointermove', 200, 1);
+    window.mnTabletCancelContact();
+    event('pointermove', 800, 0);
+    event('pointerup', 800, 0);
+    event('pointerdown', 101, 1);
+    window.dispatchEvent(new Event('blur'));
+    event('pointermove', 810, 1);
+    event('pointerdown', 102, 1);
+    event('pointermove', 820, 0); // first sign of lost contact is a hover
+    event('pointerdown', 103, 1);
+    event('lostpointercapture', 830, 0);
+    event('pointermove', 830, 1);
+    // A normal physical lift closes the group and keeps its buffered tail.
+    event('pointerdown', 104, 1);
+    event('pointermove', 240, 1);
+    defer = true;
+    event('pointerup', 240, 0);
+    event('lostpointercapture', 240, 0);
+    queued.splice(0).forEach(function (cb) { cb(); });
+    // No queued down callback may revive a gesture after focus loss.
+    event('pointerdown', 840, 1);
+    window.dispatchEvent(new Event('blur'));
+    queued.splice(0).forEach(function (cb) { cb(); });
+    defer = false;
+    inverted = false;
+    event('pointerdown', 110, 1);
+    event('pointermove', 130, 1);
+    window.mnTabletCancelContact(); // lose an uncommitted pen preview
+    event('pointerup', 130, 0);
+    window.mnTabletSampleForEvent = function () { return null; };
+    event('pointerdown', 140, 1);
+    event('pointermove', 160, 1);
+    window.mnTabletCancelContact(); // ordinary mouse survives a helper reconnect
+    event('pointerup', 160, 0);
+    window.mnTabletSampleForEvent = lookup;
+    window.mnTabletDispatchEvent = dispatch;
+  });
+  later(100, function () {
+    var msgs = __sent.slice(out.cancelStart), xs = [];
+    msgs.filter(function (m) { return m.t === 'erase'; }).forEach(function (m) {
+      for (var i = 0; i < m.pts.length; i += 2) xs.push(m.pts[i]);
+    });
+    out.cancelErases = msgs.filter(function (m) { return m.t === 'eraseEnd'; }).length;
+    out.eraseFurthest = Math.max.apply(null, xs);
+    out.cancelStrokes = msgs.filter(function (m) { return m.t === 'stroke'; }).map(function (m) { return m.sim; });
+  });
   run();
 })();
 </script>`;
@@ -242,5 +355,20 @@ if (shot) {
     process.exit(1);
   }
   const txt = m[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-  console.log(JSON.stringify(JSON.parse(txt), null, 1));
+  const result = JSON.parse(txt);
+  assert.deepEqual(result.errors, []);
+  if (scenario === 'full') {
+    assert.equal(result.afterInvert, 'pen1');
+    assert.equal(result.tabletErases, 4);
+    assert.equal(result.cancelErases, 5);
+    assert.equal(result.eraseFurthest, 240);
+    assert.deepEqual(result.cancelStrokes, [true]);
+    assert.match(result.tabletReadout, /Web mouse 0\.50 · native 0\.10–0\.90/);
+    assert.deepEqual(result.tabletStrokes, [
+      { sim: false, p: [0.19, 0.64, 0.99] },
+      { sim: false, p: [0.19, 0.64, 0.99] },
+      { sim: true, p: [0.5, 0.5, 0.5] },
+    ]);
+  }
+  console.log(JSON.stringify(result, null, 1));
 }

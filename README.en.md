@@ -11,6 +11,8 @@
 
 <p align="center"><a href="README.md">简体中文</a> · <b>English</b></p>
 
+**macOS drawing tablets.** This fork adds pressure and rear-eraser support for XPPen styluses. Build and install the paired add-on and menu bar helper using the [drawing tablet guide](native/macos/README.md).
+
 ---
 
 **MN Ink** is a MarginNote 4 add-on that brings Notability / GoodNotes-style handwriting to MarginNote: pressure brushes, hold-to-snap shapes, tidy square roots, a GoodNotes-style lasso, a partial eraser, grid paper and a laser pointer — **on mind maps and on PDF pages**.

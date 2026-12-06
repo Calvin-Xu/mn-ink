@@ -17,14 +17,18 @@ export function freehand() {
     + `var INK_FREEHAND = (function () {\n${src.slice(0, m.index)}\nreturn { ${names.map(([l, e]) => `${e}: ${l}`).join(', ')} };\n})();\n`;
 }
 
-export function page() {
+export function page({ bridgeToken, bridgePort = 38965 } = {}) {
+  const pairing = bridgeToken ? { token: bridgeToken, port: bridgePort } : null;
+  const bridge = read('addon', 'web', 'tablet-bridge.js')
+    .replace('/*@@TABLET_PAIRING@@*/ null', () => JSON.stringify(pairing));
   return read('addon', 'web', 'canvas.html')
     .replace('/*@@FREEHAND@@*/', () => freehand())
-    .replace('/*@@SHARED@@*/', () => read('addon', 'web', 'shared.js'));
+    .replace('/*@@SHARED@@*/', () => read('addon', 'web', 'shared.js'))
+    .replace('/*@@TABLET_BRIDGE@@*/', () => bridge);
 }
 
 // Ordered module list: [name, source].
-export function modules({ dev = false, live = false } = {}) {
+export function modules({ dev = false, live = false, bridgeToken, bridgePort } = {}) {
   const srcDir = path.join(root, 'addon', 'src');
   const out = [];
   for (const f of fs.readdirSync(srcDir).filter((f) => f.endsWith('.js')).sort()) {
@@ -37,6 +41,6 @@ export function modules({ dev = false, live = false } = {}) {
       out.push(['web/shared.js', read('addon', 'web', 'shared.js')]);
     }
   }
-  out.push(['web/canvas.html', `var INK_PAGE_HTML = ${JSON.stringify(page())};\n`]);
+  out.push(['web/canvas.html', `var INK_PAGE_HTML = ${JSON.stringify(page({bridgeToken, bridgePort}))};\n`]);
   return out;
 }

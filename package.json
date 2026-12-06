@@ -1,6 +1,6 @@
 {
   "name": "mn-ink",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "description": "Notability / GoodNotes-style handwriting for MarginNote 4: pressure brushes, shape snapping, GoodNotes lasso, PDF pages, stored inside the notebook",
   "type": "module",
@@ -8,15 +8,17 @@
   "author": "Jacky1n7",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:tablet": "node scripts/build.mjs --tablet",
     "build:dev": "node scripts/build.mjs --dev",
     "test": "node --test test/ && node scripts/page-test.mjs > /dev/null && echo page ok",
+    "test:tablet": "sh scripts/test-tablet.sh",
     "release": "sh scripts/release.sh"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/Jacky1n7/mn-ink.git"
+    "url": "https://github.com/Calvin-Xu/mn-ink.git"
   },
-  "homepage": "https://github.com/Jacky1n7/mn-ink",
+  "homepage": "https://github.com/Calvin-Xu/mn-ink",
   "keywords": [
     "marginnote",
     "handwriting",

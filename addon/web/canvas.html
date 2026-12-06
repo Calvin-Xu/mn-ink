@@ -164,6 +164,11 @@
     position: fixed; left: 50%; top: 84px; transform: translateX(-50%); display: none; z-index: 20;
     padding: 8px 14px; border-radius: 10px; background: rgba(30, 30, 32, 0.88); color: #fff; font-size: 13px; max-width: 80vw; text-align: center;
   }
+  #tabletReadout {
+    position: fixed; top: 8px; left: 8px; z-index: 4; pointer-events: none;
+    padding: 4px 7px; border-radius: 6px; background: var(--bar); color: var(--ink);
+    font: 11px ui-monospace, monospace; box-shadow: var(--shadow);
+  }
 </style>
 </head>
 <body>
@@ -177,10 +182,12 @@
 </div>
 <div id="pastebar" class="float"><button id="pasteBtn">粘贴</button></div>
 <div id="toast"></div>
+<output id="tabletReadout" hidden>Draw a stroke to inspect pen input.</output>
 <script>
 'use strict';
 /*@@FREEHAND@@*/
 /*@@SHARED@@*/
+/*@@TABLET_BRIDGE@@*/
 
 // ===========================================================================
 // Settings
@@ -217,7 +224,7 @@ var DEFAULT_PREFS = {
   ruler: false, rulerState: null,
   bindSelected: false, doubleTapFocus: true, gestures: true, scribbleErase: true,
   takeover: true, surface: 'map',
-  barTop: false
+  barTop: false, tabletDiagnostics: false
 };
 var GRID_STEPS = [40, 64, 100];     // surface units
 var HOLD_MS = 450;                  // pen held still this long → snap to a shape
@@ -661,7 +668,7 @@ function draw() {
     g.restore();
   }
   drawLaser();
-  if (cursor && prefs.tool === 'eraser') {
+  if (cursor && (eraser || prefs.tool === 'eraser')) {
     g.beginPath();
     g.arc(cursor[0], cursor[1], prefs.eraserSizes[prefs.eraserSize], 0, Math.PI * 2);
     g.lineWidth = 1;
@@ -765,6 +772,8 @@ var gest = null;             // { n, cx, cy, d, a }
 var tapInfo = null;          // finger tap tracking for gestures / double tap
 var lastTap = null;          // { t, x, y }
 var penId = null;            // pointer drawing right now
+var nativeContact = false, inputEpoch = 0;
+var queuedReleases = new Set();
 // Palm rejection: a hand resting on the screen must neither pan / zoom the
 // view nor count as a two-finger tap (undo). Touches near pen activity, very
 // large contacts and contacts the system cancels are treated as palm.
@@ -788,12 +797,38 @@ function rejectTouches() {
 }
 var holdTimer = 0;
 
-function pressureOf(e) {
-  if (e.pointerType !== 'pen') return 0.5;
-  var p = e.pressure || 0;
+// A WebView can deliver a tablet as an ordinary mouse. In that case its
+// DOM pressure defaults to 0.5. Only a matching native sample can override it.
+function tabletInput(e) {
+  var pen = e.pointerType === 'pen';
+  var inverted = pen && (e.button === 5 || (e.buttons & 32) !== 0);
+  var native = window.mnTabletSampleForEvent && window.mnTabletSampleForEvent(e);
+  if (native && native.contact && Number.isFinite(native.pressure)) {
+    return { pressure: Math.max(0, Math.min(1, native.pressure)), inverted: inverted || native.eraser, source: 'native' };
+  }
+  return { pressure: pen ? e.pressure : null, inverted: inverted, source: pen ? 'pen' : 'mouse' };
+}
+
+function inkPressure(p) {
+  if (p === null) return 0.5;
   // Pencil reports light writing as ~0.1–0.4; lift it so normal writing is not hairline.
   p = 1 - (1 - p) * (1 - p);
   return Math.max(0.05, Math.min(1, p));
+}
+
+var tabletReadout = document.getElementById('tabletReadout'), tabletRange = null;
+function reportTabletInput(e, input) {
+  if (!prefs.tabletDiagnostics) return;
+  var p = input.pressure === null ? e.pressure : input.pressure;
+  if (e.type === 'pointerdown' || !tabletRange || tabletRange.source !== input.source) {
+    tabletRange = { min: p, max: p, source: input.source };
+  }
+  tabletRange.min = Math.min(p, tabletRange.min);
+  tabletRange.max = Math.max(p, tabletRange.max);
+  var state = window.mnTabletBridgeState ? ' · link ' + window.mnTabletBridgeState() : '';
+  tabletReadout.textContent = 'Web ' + e.pointerType + ' ' + e.pressure.toFixed(2) + ' · ' +
+    input.source + ' ' + tabletRange.min.toFixed(2) + '–' + tabletRange.max.toFixed(2) +
+    ' · ' + (input.inverted ? 'eraser' : 'tip') + ' · buttons ' + e.buttons + state;
 }
 
 function gestureInfo() {
@@ -835,8 +870,31 @@ function consumeTap(x, y) {
   return false;
 }
 
-cv.addEventListener('pointerdown', function (e) {
-  e.preventDefault();
+// The optional native bridge may briefly queue mouse-classified events while
+// their matching tablet samples arrive. Capture and sample lists belong to
+// this DOM dispatch, even if the drawing callback runs a few ms later.
+function onCanvasPointer(type, handle) {
+  cv.addEventListener(type, function (e) {
+    if (type === 'pointerdown') {
+      queuedReleases.delete(e.pointerId);
+      e.preventDefault();
+      if (e.pointerType === 'mouse' && (e.button === 0 || e.button === 5)) cv.setPointerCapture(e.pointerId);
+    }
+    var coalesced = type === 'pointermove' && e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    var forecast = type === 'pointermove' && e.getPredictedEvents ? e.getPredictedEvents() : [];
+    var epoch = inputEpoch, release = type === 'pointerup' || type === 'pointercancel';
+    if (release) queuedReleases.add(e.pointerId);
+    var deliver = function () {
+      if (epoch !== inputEpoch) return;
+      if (release) queuedReleases.delete(e.pointerId);
+      handle(e, coalesced, forecast);
+    };
+    if (e.pointerType === 'mouse' && window.mnTabletDispatchEvent) window.mnTabletDispatchEvent(e, deliver);
+    else deliver();
+  });
+}
+
+onCanvasPointer('pointerdown', function (e) {
   hidePaste();
   if (popover) {
     closePopover();
@@ -857,30 +915,34 @@ cv.addEventListener('pointerdown', function (e) {
     gest = gestureInfo();
     return;
   }
-  if (e.pointerType === 'mouse' && e.button !== 0) return;
-  if (e.pointerType === 'pen') {
+  var input = tabletInput(e);
+  if (e.pointerType === 'mouse' && e.button !== 0 && !input.inverted) return;
+  if (penId !== null) endPointer({pointerId: penId, pointerType: 'pen'}, true);
+  if (input.pressure !== null) {
     penAt = performance.now();
     rejectTouches();
   }
-  if (consumeTap(x, y)) return;
-  var rh = rulerHit(x, y);
+  reportTabletInput(e, input);
+  if (!input.inverted && consumeTap(x, y)) return;
+  nativeContact = input.source === 'native';
+  var rh = input.inverted ? null : rulerHit(x, y);
   if (rh && rh.kind !== 'edge') {
     rulerDrag = rh.kind === 'rotate'
       ? { mode: 'rotate', a0: ruler.a, p0: Math.atan2(y - ruler.y, x - ruler.x) }
       : { mode: 'move', x0: x, y0: y, rx: ruler.x, ry: ruler.y };
     penId = e.pointerId;
-    cv.setPointerCapture(e.pointerId);
+    if (e.pointerType !== 'mouse') cv.setPointerCapture(e.pointerId);
     return;
   }
   touches.clear();
   gest = null;
   penId = e.pointerId;
-  cv.setPointerCapture(e.pointerId);
-  startTool(e, rh && rh.kind === 'edge' ? rh : null);
+  if (e.pointerType !== 'mouse') cv.setPointerCapture(e.pointerId);
+  startTool(e, rh && rh.kind === 'edge' ? rh : null, input);
   schedule();
 });
 
-cv.addEventListener('pointermove', function (e) {
+onCanvasPointer('pointermove', function (e, coalesced, forecast) {
   var x = e.clientX, y = e.clientY;
   if (e.pointerType === 'pen' && (e.buttons || e.pressure > 0)) penAt = performance.now(); // touching, not hovering
   if (e.pointerType === 'touch') {
@@ -911,11 +973,16 @@ cv.addEventListener('pointermove', function (e) {
     gest = ng;
     return;
   }
-  if (prefs.tool === 'eraser') {
+  if (eraser || prefs.tool === 'eraser') {
     cursor = [x, y];
     if (penId === null) schedule();
   }
   if (e.pointerId !== penId) return;
+  if (!e.buttons) {
+    // A lost mouse-up followed by hover must never extend an eraser gesture.
+    endPointer(e, true);
+    return;
+  }
   if (rulerDrag) {
     if (rulerDrag.mode === 'move') {
       ruler.x = rulerDrag.rx + (x - rulerDrag.x0);
@@ -927,12 +994,14 @@ cv.addEventListener('pointermove', function (e) {
     schedule();
     return;
   }
-  var list = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
-  if (!list || !list.length) list = [e];
+  var list = coalesced && coalesced.length ? coalesced : [e];
   for (var i = 0; i < list.length; i++) moveTool(list[i]);
   predicted = [];
-  if (active && !active.shape && !active.ruler && e.getPredictedEvents) {
-    e.getPredictedEvents().forEach(function (pe) { predicted.push([pe.clientX, pe.clientY, pressureOf(pe)]); });
+  if (active && !active.shape && !active.ruler && forecast) {
+    forecast.forEach(function (pe) {
+      var p = pe.pointerType === 'pen' ? inkPressure(pe.pressure) : active.pts[active.pts.length - 1][2];
+      predicted.push([pe.clientX, pe.clientY, p]);
+    });
   }
   schedule();
 });
@@ -977,6 +1046,7 @@ function endPointer(e, cancelled) {
   if (e.pointerType === 'pen') penAt = performance.now();
   if (e.pointerId !== penId) return;
   penId = null;
+  nativeContact = false;
   predicted = [];
   if (rulerDrag) {
     rulerDrag = null;
@@ -986,8 +1056,24 @@ function endPointer(e, cancelled) {
   endTool(e, cancelled);
   schedule();
 }
-cv.addEventListener('pointerup', function (e) { endPointer(e, false); });
-cv.addEventListener('pointercancel', function (e) { endPointer(e, true); });
+onCanvasPointer('pointerup', function (e) { endPointer(e, false); });
+onCanvasPointer('pointercancel', function (e) { endPointer(e, true); });
+function cancelCanvasContact() {
+  inputEpoch++;
+  queuedReleases.clear();
+  if (penId !== null) endPointer({pointerId: penId, pointerType: 'pen'}, true);
+}
+window.mnTabletCancelContact = function () {
+  // A missing helper may reconnect repeatedly during an ordinary mouse drag.
+  // Only a stroke actually sourced from the helper depends on its connection.
+  if (nativeContact) cancelCanvasContact();
+};
+window.addEventListener('blur', cancelCanvasContact);
+document.addEventListener('visibilitychange', function () { if (document.hidden) cancelCanvasContact(); });
+cv.addEventListener('lostpointercapture', function (e) {
+  // An implicit loss follows a real pointerup. Let its queued delivery commit.
+  if (e.pointerId === penId && !queuedReleases.has(e.pointerId)) cancelCanvasContact();
+});
 cv.addEventListener('pointerleave', function () { if (cursor && penId === null) { cursor = null; schedule(); } });
 cv.addEventListener('dblclick', function (e) {
   if (prefs.tool === 'hand' && prefs.doubleTapFocus && surface === 'map') send({ t: 'tapCard', x: e.clientX, y: e.clientY });
@@ -1052,26 +1138,26 @@ function styleFor(slot) {
   };
 }
 
-function startTool(e, edge) {
+function startTool(e, edge, input) {
   var x = e.clientX, y = e.clientY;
-  var tool = prefs.tool;
-  var slot = activeSlot();
+  var tool = input.inverted ? 'eraser' : prefs.tool;
+  var slot = input.inverted ? null : activeSlot();
   if (slot || tool === 'shape') {
     if (sel) clearSelection(true);
     var src = slot || penSlot();
     var st = styleFor(src);
     active = {
       lid: ++lidSeq, tool: st.tool, slot: src, isShapeTool: tool === 'shape', brush: st.brush, color: st.color, size: st.size, op: st.op,
-      ps: prefs.pressureSens / 100, sim: e.pointerType !== 'pen' || st.tool === 'marker',
+      ps: prefs.pressureSens / 100, sim: input.pressure === null || st.tool === 'marker',
       dash: tool === 'shape' && prefs.shapeDash,
       pts: [], shape: null, base: null, p0: null, still: [x, y], t0: performance.now(),
       ruler: edge ? { side: edge.side } : null
     };
-    pushPoint(x, y, pressureOf(e));
+    pushPoint(x, y, inkPressure(input.pressure));
     armHold();
   } else if (tool === 'eraser') {
     if (sel) clearSelection(true);
-    eraser = { g: 'e' + Date.now(), buf: [[x, y]], sentAt: 0 };
+    eraser = { g: 'e' + Date.now(), buf: [[x, y]], sentAt: 0, inverted: input.inverted };
     cursor = [x, y];
     flushEraser(true);
   } else if (tool === 'lasso') {
@@ -1091,7 +1177,10 @@ function pushPoint(x, y, p) {
     x = q[0]; y = q[1];
   }
   var last = active.pts[active.pts.length - 1];
-  if (last && last[0] === x && last[1] === y) return;
+  if (last && last[0] === x && last[1] === y) {
+    last[2] = p;
+    return;
+  }
   active.pts.push([x, y, p]);
 }
 
@@ -1135,6 +1224,18 @@ function startLasso(x, y) {
 
 function moveTool(e) {
   var x = e.clientX, y = e.clientY;
+  var input = tabletInput(e);
+  if (input.source === 'native') nativeContact = true;
+  reportTabletInput(e, input);
+  // If the first native sample arrived after mouse-down, the preview has not
+  // been committed yet. Pick up the physical eraser on this contact.
+  if (active && input.inverted) {
+    clearTimeout(holdTimer);
+    active = null;
+    snapMark = null;
+    startTool(e, null, input);
+    return;
+  }
   if (active) {
     if (active.shape) {
       // Hold, then drag: fine-tune the recognised shape.
@@ -1144,12 +1245,19 @@ function moveTool(e) {
       active.shape = inkAdjustShape(active.base, active.p0, p);
       return;
     }
-    pushPoint(x, y, pressureOf(e));
+    var lastPressure = active.pts[active.pts.length - 1][2];
+    var p = input.pressure === null ? lastPressure : inkPressure(input.pressure);
+    if (active.sim && active.tool === 'pen' && input.pressure !== null) {
+      active.sim = false;
+      active.pts.forEach(function (point) { point[2] = p; });
+    }
+    pushPoint(x, y, p);
     if (Math.hypot(x - active.still[0], y - active.still[1]) > 4) {
       active.still = [x, y];
       armHold();
     }
   } else if (eraser) {
+    cursor = [x, y];
     eraser.buf.push([x, y]);
     flushEraser(false);
   } else if (lasso) {
@@ -1309,11 +1417,14 @@ function endTool(e, cancelled) {
     if (s.shape && s.tool !== 'marker') s.shape = finalizeShape(s.shape);
     commitStroke(s, e);
   } else if (eraser) {
-    flushEraser(true);
+    var inverted = eraser.inverted;
+    // Applied erases form one undo group. Discard any unflushed tail after an
+    // interrupted contact, and close the group without extending the erasure.
+    if (!cancelled) flushEraser(true);
     eraser = null;
     send({ t: 'eraseEnd' });
-    if (e.pointerType !== 'mouse') cursor = null;
-    if (prefs.eraserReturn && prevTool) setTool(prevTool);
+    if (inverted || e.pointerType !== 'mouse') cursor = null;
+    if (!cancelled && !inverted && prefs.eraserReturn && prevTool) setTool(prevTool);
   } else if (lasso) {
     var l = lasso;
     lasso = null;
@@ -1807,7 +1918,7 @@ function buildSlotPop() {
   n.appendChild(h4('不透明度'));
   n.appendChild(slider('', 10, 100, 5, Math.round(s.op * 100), function (v) { return v + '%'; }, function (v) { s.op = v / 100; savePrefs(); }));
   if (s.kind === 'pen') {
-    n.appendChild(h4('压感灵敏度（Apple Pencil，所有笔共用）'));
+    n.appendChild(h4('压感灵敏度（所有笔共用）'));
     n.appendChild(slider('', 0, 100, 5, prefs.pressureSens, function (v) { return v + '%'; }, function (v) { prefs.pressureSens = v; savePrefs(); }));
   }
   n.appendChild(h4('直线'));
@@ -1964,6 +2075,13 @@ function buildLayersPop() {
 function buildSettingsPop() {
   var n = el('div');
   n.style.width = '300px';
+  n.appendChild(toggleRow('数位笔输入 · Tablet input', '显示输入来源、压力范围和橡皮状态', function () {
+    return prefs.tabletDiagnostics;
+  }, function (v) {
+    prefs.tabletDiagnostics = v;
+    tabletReadout.hidden = !v;
+    tabletRange = null;
+  }));
   n.appendChild(h4('书写背景（只在书写时显示）'));
   n.appendChild(seg([['none', '无'], ['square', '方格'], ['dot', '点阵'], ['ruled', '横线']], prefs.grid, function (v) {
     prefs.grid = v; savePrefs(); drawGrid(); renderBar(); refreshPop();
@@ -2141,6 +2259,7 @@ window.ink = {
   },
   init: function (o) {
     merge(o.prefs);
+    tabletReadout.hidden = !prefs.tabletDiagnostics;
     if (o.view) {
       view.minZ = o.view.minZ || view.minZ;
       view.maxZ = o.view.maxZ || view.maxZ;

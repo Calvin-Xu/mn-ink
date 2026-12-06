@@ -83,13 +83,18 @@ test('commit replaces only dirty groups, in one undo step', () => {
   w.ctx.INK_STORE = { topicId: 'T', noteId: note.noteId, strokes: [stroke('a', 'C1'), stroke('b', 'C2')], byId: {}, dirty: { C1: true, C2: true }, file: false, sig: '' };
   vm.runInContext('inkCommit("书写")', w.ctx);
   assert.equal(note.comments.length, 3);
-  w.ctx.INK_STORE.strokes.push(stroke('c', 'C1'));
+  const tabletStroke = { ...stroke('c', 'C1'), b: 'fountain', ps: 0.8, sim: false, pts: [0, 0, 0.19, 1, 1, 0.99] };
+  w.ctx.INK_STORE.strokes.push(tabletStroke);
   w.ctx.INK_STORE.dirty = { C1: true };
   const before = w.undo.length;
   vm.runInContext('inkCommit("书写")', w.ctx);
   assert.equal(w.undo.length, before + 1);
   const back = w.ctx.inkParseGroups(note);
   assert.equal(back.map((s) => s.id).sort().join(), 'a,b,c');
+  const restored = back.find((s) => s.id === tabletStroke.id);
+  assert.deepEqual(restored.pts, tabletStroke.pts);
+  assert.equal(restored.ps, tabletStroke.ps);
+  assert.equal(Boolean(restored.sim), false);
   assert.equal(note.comments.length, 3);
 });
 

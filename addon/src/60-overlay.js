@@ -54,7 +54,8 @@ function inkOpenOverlay(addon, wanted) {
   web.delegate = delegate;
   ctx.host.superview.insertSubviewAboveSubview(web, ctx.host);
   INK_UI = { web: web, delegate: delegate, addon: addon, lastSeq: 0, surface: surface };
-  web.loadHTMLStringBaseURL(INK_PAGE_HTML, null);
+  var macHost = Application.sharedInstance().osType === 2;
+  web.loadHTMLStringBaseURL(INK_PAGE_HTML.replace('/*@@TABLET_HOST@@*/ true', String(macHost)), null);
   inkGuardMNPen(addon);
   inkRefreshButton(addon);
   inkMarkMNPens();
