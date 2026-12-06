@@ -58,6 +58,59 @@ import Foundation
         expect(point(42, 0.3), eraser: false, phase: "down", pressure: 0.3)
     }
 
+    static func checkContactPositions() {
+        var routing = PenContactRoute()
+        let window = TargetPenWindow(id: 41, bounds: CGRect(x: -1900, y: -64, width: 1800, height: 1000))
+        var front: TargetPenWindow? = window, hit: CGWindowID? = window.id, inspections = 0
+        let center = CGPoint(x: -1000, y: 436)
+        func send(_ phase: String, at point: CGPoint, time: Double, allowed: Bool = true) -> PenWindowPosition? {
+            let contact = phase == "down" || phase == "move"
+            let sample = PenSample(t: time, pressure: contact ? 0.6 : 0, eraser: false, contact: contact, phase: phase)
+            return routing.position(for: sample, at: point, allowed: allowed, now: time,
+                                    hit: { hit }, front: { inspections += 1; return front })
+        }
+        check(send("hover", at: center, time: 0) == nil && inspections == 0, "Hover inspected windows")
+        let down = send("down", at: center, time: 1)
+        check(down?.u == 0.5 && down?.v == 0.5 && down?.w == 1800 && down?.h == 1000, "Wrong window coordinates")
+        for i in 1...10 {
+            check(send("move", at: center, time: 1 + Double(i) / 200) != nil, "Valid stroke was interrupted")
+        }
+        check(inspections == 1, "Inspected window list at tablet sample rate")
+        hit = 62 // Another app, a menu, popover or a second MarginNote window.
+        check(send("move", at: center, time: 1.06) == nil, "Covered window accepted input")
+        hit = window.id
+        check(send("move", at: center, time: 1.07) == nil, "Re-entered after losing window")
+        check(send("down", at: center, time: 2) != nil, "Failed to start next stroke")
+        front = TargetPenWindow(id: window.id, bounds: window.bounds.offsetBy(dx: 12, dy: 0))
+        check(send("move", at: center, time: 2.12) == nil, "Continued across window move")
+        front = window
+        let outside = CGPoint(x: window.bounds.minX - 1, y: center.y)
+        check(send("down", at: outside, time: 3) == nil, "Outside contact was routed")
+        check(send("move", at: center, time: 3.1) == nil, "Stroke started after entering mid-contact")
+        check(send("down", at: center, time: 4, allowed: false) == nil, "Modified down was routed")
+        _ = send("down", at: center, time: 5)
+        check(send("up", at: center, time: 5.1) == nil && routing.window == nil, "Up exposed location")
+        check(!PenContactRoute.permits(type: .rightMouseDown, flags: [], buttons: 1), "Barrel click routed")
+        check(!PenContactRoute.permits(type: .tabletPoint, flags: .maskControl, buttons: 1), "Modifier routed")
+        check(!PenContactRoute.permits(type: .tabletPoint, flags: [], buttons: 3), "Auxiliary tablet button routed")
+        check(PenContactRoute.permits(type: .tabletPoint, flags: [], buttons: 1), "Ordinary tip was blocked")
+        // AppKit on a secondary screen may report window number zero at a
+        // clear point. In that case only unobstructed parts of the CG window pass.
+        hit = nil
+        front = TargetPenWindow(id: window.id, bounds: window.bounds, coveringWindows: [
+            CGRect(x: center.x - 10, y: center.y - 20, width: 20, height: 40)
+        ])
+        check(send("down", at: center, time: 6) == nil, "Unknown hit over a popover was routed")
+        let clearPoint = CGPoint(x: center.x + 100, y: center.y)
+        check(send("down", at: clearPoint, time: 7)?.v == 0.5, "Uncovered external-screen contact was blocked")
+        front = TargetPenWindow(id: window.id, bounds: window.bounds, coveringWindows: [window.bounds])
+        check(send("move", at: clearPoint, time: 7.12) == nil, "New foreground overlay was ignored")
+        let cg = CGEvent(source: nil)!
+        cg.type = .leftMouseDragged
+        cg.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: 53)
+        check(TargetPenWindow.hit(at: center, event: cg) == 53, "Ignored explicit event window")
+    }
+
     @MainActor static func testNetwork(port: UInt16, token: String, server: BridgeServer) async throws {
         let endpoint = URL(string: "ws://127.0.0.1:\(port)")!
         let session = URLSession(configuration: .ephemeral)
@@ -87,6 +140,12 @@ import Foundation
         let obj = try await json(paired)
         check(Set(obj.keys) == ["t", "pressure", "eraser", "contact", "phase"], "Unexpected exposed fields")
         check(obj["pressure"] as? Double == 0.3125 && obj["eraser"] as? Bool == true, "Sample mismatch")
+        var located = sample
+        located.pos = PenWindowPosition(u: 0.2, v: 0.8, w: 900, h: 600)
+        server.publish(.sample(located))
+        let positioned = try await json(paired)
+        let position = positioned["pos"] as? [String: Double]
+        check(position == ["u": 0.2, "v": 0.8, "w": 900, "h": 600], "Unexpected positional payload")
         server.publish(.reset)
         let reset = try await json(paired)
         check(reset["reset"] as? Bool == true, "Failed reset")
@@ -101,6 +160,7 @@ import Foundation
 
     static func main() throws {
         checkInput()
+        checkContactPositions()
         let token = UUID().uuidString
         let server = try BridgeServer(port: 0, token: token)
         let timeout = DispatchWorkItem { fatalError("Native checks timed out") }

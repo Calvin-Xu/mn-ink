@@ -29,6 +29,14 @@ private func wait(until condition: () -> Bool, for description: String) throws {
 private final class TestHost: NSObject, WKNavigationDelegate {
     var messages: [[String: Any]] = []
     var error: Error?
+    let windowSize = CGSize(width: 1240, height: 830)
+    var viewport = CGRect(x: 32, y: 74, width: 800, height: 600)
+    let nativeControl = CGRect(x: 87, y: 140, width: 68, height: 68) // in viewport coordinates
+    var deniedNativeHits = 0
+
+    var viewportJS: String {
+        "{x:\(viewport.minX),y:\(viewport.minY),width:\(viewport.width),height:\(viewport.height),winWidth:\(windowSize.width),winHeight:\(windowSize.height)}"
+    }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -48,7 +56,18 @@ private final class TestHost: NSObject, WKNavigationDelegate {
             var commands = ["ink.ack(\(sequence))"]
             for item in items {
                 if item["t"] as? String == "ready" {
-                    commands.append("ink.init({surface:'doc',storage:'notebook',view:{ox:0,oy:0,z:1}})")
+                    commands.append("ink.init({surface:'doc',surfaces:{map:true,doc:true},macHost:true,storage:'notebook',nativeViewport:\(viewportJS),view:{ox:0,oy:0,z:1}})")
+                } else if item["t"] as? String == "nativeHit" {
+                    guard let id = item["id"], let u = item["u"] as? Double, let v = item["v"] as? Double,
+                          let w = item["w"] as? Double, let h = item["h"] as? Double else {
+                        throw Failure("Malformed native hit request")
+                    }
+                    let windowPoint = CGPoint(x: u * w, y: v * h)
+                    let local = CGPoint(x: windowPoint.x - viewport.minX, y: windowPoint.y - viewport.minY)
+                    let allowed = w == windowSize.width && h == windowSize.height && viewport.contains(windowPoint) && !nativeControl.contains(local)
+                    if !allowed { deniedNativeHits += 1 }
+                    let json = try JSONSerialization.data(withJSONObject: ["id": id, "ok": allowed])
+                    commands.append("ink.nativeHit(" + String(decoding: json, as: UTF8.self) + ")")
                 } else if item["t"] as? String == "stroke", let id = item["lid"] as? Int {
                     commands.append("ink.committed({lid:\(id),ok:true})")
                 }
@@ -120,7 +139,7 @@ private enum WebKitStrokeTest {
             // The test window stays offscreen; exercise the visible document behavior.
             Object.defineProperty(document, 'hidden', {get: () => false});
             window.domPointerTypes = [];
-            addEventListener('pointerdown', e => domPointerTypes.push(e.pointerType), true);
+            addEventListener('pointerdown', e => { if (e.isTrusted) domPointerTypes.push(e.pointerType); }, true);
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: configuration)
         web.navigationDelegate = host
@@ -133,10 +152,10 @@ private enum WebKitStrokeTest {
                  for: "authenticated drawing page")
         var input = TabletInput()
         var serial = 0
-        func send(_ type: NSEvent.EventType, x: Int, pressure: Double) throws {
+        func send(_ type: NSEvent.EventType, x: Int, y: Int, pressure: Double, deliverDOM: Bool) throws {
             serial += 1
             FixtureMouse.mask = type == .leftMouseUp ? 0 : 1
-            let position = NSPoint(x: x, y: 300 + (serial % 3) * 4)
+            let position = NSPoint(x: x, y: 600 - y)
             guard let base = NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
                                                 timestamp: ProcessInfo.processInfo.systemUptime,
                                                 windowNumber: window.windowNumber, context: nil, eventNumber: serial,
@@ -146,14 +165,21 @@ private enum WebKitStrokeTest {
             cg.setIntegerValueField(.tabletEventDeviceID, value: 11)
             cg.setIntegerValueField(.tabletEventPointButtons, value: type == .leftMouseUp ? 0 : 1)
             cg.setDoubleValueField(.tabletEventPointPressure, value: pressure)
-            guard let event = NSEvent(cgEvent: cg), let update = input.read(event),
-                  let hit = web.hitTest(position) else { throw Failure("Could not read native event") }
-            server.publish(update)
-            switch type {
-            case .leftMouseDown: hit.mouseDown(with: event)
-            case .leftMouseDragged: hit.mouseDragged(with: event)
-            case .leftMouseUp: hit.mouseUp(with: event)
-            default: throw Failure("Unexpected native event type")
+            guard let event = NSEvent(cgEvent: cg), case .sample(var sample) = input.read(event) else {
+                throw Failure("Could not read native event")
+            }
+            sample.pos = .init(u: (CGFloat(x) + host.viewport.minX) / host.windowSize.width,
+                               v: (CGFloat(y) + host.viewport.minY) / host.windowSize.height,
+                               w: host.windowSize.width, h: host.windowSize.height)
+            server.publish(.sample(sample))
+            if deliverDOM {
+                guard let hit = web.hitTest(position) else { throw Failure("Could not hit drawing view") }
+                switch type {
+                case .leftMouseDown: hit.mouseDown(with: event)
+                case .leftMouseDragged: hit.mouseDragged(with: event)
+                case .leftMouseUp: hit.mouseUp(with: event)
+                default: throw Failure("Unexpected native event type")
+                }
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.022))
         }
@@ -166,11 +192,11 @@ private enum WebKitStrokeTest {
             guard let event = NSEvent(cgEvent: cg) else { throw Failure("Could not read proximity event") }
             if let update = input.read(event) { server.publish(update) }
         }
-        func stroke() throws {
-            try send(.leftMouseDown, x: 240, pressure: 0.12)
-            try send(.leftMouseDragged, x: 260, pressure: 0.56)
-            try send(.leftMouseDragged, x: 280, pressure: 0.90)
-            try send(.leftMouseUp, x: 280, pressure: 0)
+        func stroke(x: Int = 240, y: Int = 300, deliverDOM: Bool = true) throws {
+            try send(.leftMouseDown, x: x, y: y, pressure: 0.12, deliverDOM: deliverDOM)
+            try send(.leftMouseDragged, x: x + 20, y: y + 4, pressure: 0.56, deliverDOM: deliverDOM)
+            try send(.leftMouseDragged, x: x + 40, y: y + 8, pressure: 0.90, deliverDOM: deliverDOM)
+            try send(.leftMouseUp, x: x + 40, y: y + 8, pressure: 0, deliverDOM: deliverDOM)
         }
         try proximity(.pen, entering: true)
         try stroke()
@@ -189,10 +215,44 @@ private enum WebKitStrokeTest {
         guard (try evaluate("domPointerTypes", in: web) as? [String]) == ["mouse", "mouse", "mouse"] else {
             throw Failure("Test did not exercise the mouse-classified tablet compatibility path")
         }
+        // Only publish tablet packets, withholding every WebKit contact. Prove
+        // the packet-only path respects both the host hit test and DOM controls.
+        try stroke(x: 100, y: 154, deliverDOM: false)
+        try wait(until: { host.deniedNativeHits > 0 }, for: "native control hit rejection")
+        guard let button = try evaluate("""
+            (() => { const b = document.querySelector('.grip').getBoundingClientRect();
+                     return [Math.floor(b.x + b.width / 2), Math.floor(b.y + b.height / 2)]; })()
+            """, in: web) as? [Int], button.count == 2 else { throw Failure("Could not locate the toolbar grip") }
+        try stroke(x: button[0], y: button[1], deliverDOM: false)
+
+        // The parent window is wider and taller than the WebKit drawing view.
+        // Move the active pane, then verify local pixel coordinates on the wire.
+        host.viewport.origin = CGPoint(x: 300, y: 115)
+        _ = try evaluate("ink.nativeViewport(\(host.viewportJS)); true", in: web)
+        try stroke(x: 410, y: 238, deliverDOM: false)
+        try wait(until: { ink().count >= 3 }, for: "native-only pen stroke")
+        guard let points = ink().last?["pts"] as? [Double], points.count >= 6,
+              abs(points[0] - 410) < 1, abs(points[1] - 238) < 1,
+              abs(points[points.count - 3] - 450) < 1 else {
+            throw Failure("Native-only stroke did not land on the expected pane coordinates")
+        }
+        try proximity(.pen, entering: false)
+        try proximity(.eraser, entering: true)
+        let beforeErase = host.messages.count
+        try stroke(x: 410, y: 238, deliverDOM: false)
+        try wait(until: { host.messages.dropFirst(beforeErase).contains { $0["t"] as? String == "eraseEnd" } },
+                 for: "native-only eraser lift")
+        let replay = host.messages.dropFirst(beforeErase)
+        guard let erase = replay.first(where: { $0["t"] as? String == "erase" })?["pts"] as? [Double],
+              erase.count >= 2, abs(erase[0] - 410) < 1, abs(erase[1] - 238) < 1 else {
+            throw Failure("Native-only eraser did not hit the pen stroke")
+        }
+        // Wait past the DOM preference window so a late duplicate can surface.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         let sequence = host.messages.compactMap { $0["t"] as? String }.filter { $0 == "stroke" || $0 == "eraseEnd" }
-        guard sequence == ["stroke", "eraseEnd", "stroke"],
-              host.messages.contains(where: { $0["t"] as? String == "erase" }) else {
-            throw Failure("Unexpected drawing operations: \(sequence)")
+        guard sequence == ["stroke", "eraseEnd", "stroke", "stroke", "eraseEnd"],
+              (try evaluate("domPointerTypes.length", in: web) as? Int) == 3 else {
+            throw Failure("Unexpected drawing operations or extra DOM input: \(sequence)")
         }
         for item in ink() {
             guard item["sim"] as? Bool == false, let points = item["pts"] as? [Double] else {
@@ -205,6 +265,7 @@ private enum WebKitStrokeTest {
             }
             print("Native pressure preserved in stroke:", pressures)
         }
-        print("PASS: real WKWebView, paired WebSocket, pen → temporary eraser → pen")
+        if let error = host.error { throw error }
+        print("PASS: paired WKWebView with DOM + native input, native-only pen and eraser, and protected toolbar and host controls")
     }
 }

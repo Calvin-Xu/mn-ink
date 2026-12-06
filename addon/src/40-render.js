@@ -113,12 +113,15 @@ function inkFindViews(addon) {
 // In Catalyst, the WK content can be inset inside the add-on's view, and
 // a mind map can be inset or scaled inside its scroll view's zooming view.
 // Measure the whole transform between the two actual coordinate spaces.
+function inkInputView(ui) {
+  if (!ui.inputView || !ui.inputView.window) ui.inputView = inkFindChild(ui.web, 'WKContentView', 5);
+  return ui.inputView;
+}
+
 function inkSurfView(ctx) {
   var input = ctx.host;
   if (typeof INK_UI !== 'undefined' && INK_UI && INK_UI.surface === ctx.kind) {
-    var ui = INK_UI;
-    if (!ui.inputView || !ui.inputView.window) ui.inputView = inkFindChild(ui.web, 'WKContentView', 5);
-    input = ui.inputView || ui.web;
+    input = inkInputView(INK_UI) || INK_UI.web;
   }
   if (input && ctx.canvas.convertRectToView) {
     var r = ctx.canvas.convertRectToView({ x: 0, y: 0, width: 100, height: 100 }, input);

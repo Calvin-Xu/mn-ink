@@ -18,6 +18,7 @@ const radicals = JSON.parse(fs.readFileSync(path.join(root, 'test', 'fixtures', 
 const prelude = `<script>
 window.__sent = []; window.__errors = [];
 window.onerror = function (m, s, l, c) { __errors.push(m + ' @' + l + ':' + c); };
+window.__browserSetPointerCapture = Element.prototype.setPointerCapture;
 Element.prototype.setPointerCapture = function () {};
 window.__pendingBatches = [];
 window.__inkTransport = function (url) {
@@ -415,6 +416,27 @@ const harness = `<script>
   later(70, function () {
     out.liftPaths = __sent.slice(out.liftStart).filter(function (m) { return m.t === 'stroke'; })
       .map(function (m) { return m.pts.filter(function (_, i) { return i % 3 === 0; }); });
+    out.captureStart = __sent.length;
+    // Synthetic pen ids do not exist in the browser's capture table. Exercise
+    // that real DOM exception and release both inside and outside the canvas.
+    cv.setPointerCapture = window.__browserSetPointerCapture;
+    [101, 102].forEach(function (id) {
+      function pointer(target, type, x) {
+        target.dispatchEvent(new PointerEvent(type, { pointerType: 'pen', pointerId: id, clientX: x,
+          clientY: 490, pressure: 0.4, buttons: type === 'pointerup' ? 0 : 1, bubbles: true }));
+      }
+      pointer(cv, 'pointerdown', 30);
+      if (!uncapturedPointers.has(id)) throw new Error('Capture rejection was not exercised');
+      var releaseTarget = id === 101 ? cv : document.body;
+      pointer(releaseTarget, 'pointermove', 55);
+      pointer(releaseTarget, 'pointerup', 55);
+      if (uncapturedPointers.has(id) || penId !== null) throw new Error('Missed the release of an uncaptured pen');
+    });
+    delete cv.setPointerCapture;
+  });
+  later(70, function () {
+    out.capturePaths = __sent.slice(out.captureStart).filter(function (m) { return m.t === 'stroke'; })
+      .map(function (m) { return m.pts.filter(function (_, i) { return i % 3 === 0; }); });
     out.popupStrokeStart = __sent.length;
     var lookup = window.mnTabletSampleForEvent;
     ['pen', 'tablet mouse', 'mouse', 'touch'].forEach(function (kind) {
@@ -507,6 +529,7 @@ if (shot) {
     assert.equal(result.cancelErases, 5);
     assert.equal(result.eraseFurthest, 240);
     assert.deepEqual(result.liftPaths, [[100, 120, 130], [160, 182]]);
+    assert.deepEqual(result.capturePaths, [[30, 55], [30, 55]]);
     assert.equal(result.popupStrokes, 2);
     assert.equal(result.retryStable, true);
     assert.equal(result.heldBeforeSwitch, true);

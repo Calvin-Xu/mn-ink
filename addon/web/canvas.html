@@ -839,6 +839,7 @@ var hoverLiftTimer = 0;
 var nativeContact = false, inputEpoch = 0;
 var possibleTabletTouch = null;
 var queuedReleases = new Set();
+var uncapturedPointers = new Set();
 // Palm rejection: a hand resting on the screen must neither pan / zoom the
 // view nor count as a two-finger tap (undo). Touches near pen activity, very
 // large contacts and contacts the system cancels are treated as palm.
@@ -867,7 +868,7 @@ var holdTimer = 0;
 function tabletInput(e) {
   var pen = e.pointerType === 'pen';
   var inverted = pen && (e.button === 5 || (e.buttons & 32) !== 0);
-  var native = window.mnTabletSampleForEvent && window.mnTabletSampleForEvent(e);
+  var native = e === replayEvent ? replaySample : window.mnTabletSampleForEvent && window.mnTabletSampleForEvent(e);
   if (native && native.contact && Number.isFinite(native.pressure)) {
     return { pressure: Math.max(0, Math.min(1, native.pressure)), inverted: inverted || native.eraser, source: 'native' };
   }
@@ -882,6 +883,51 @@ function inkPressure(p) {
 }
 
 var tabletReadout = document.getElementById('tabletReadout'), tabletRange = null;
+var nativeViewport = null, replayEvent = null, replaySample = null, nativeCount = 0, nativeOutcome = '', tabletText = '';
+function renderTabletStatus() {
+  if (prefs.tabletDiagnostics) tabletReadout.textContent = [tabletText, nativeOutcome].filter(Boolean).join(' · ') || 'Draw a stroke to inspect pen input.';
+}
+window.mnInkNativeStatus = function (status) {
+  if (status === 'captured') nativeCount++;
+  nativeOutcome = (surface === 'map' ? 'Mind map' : 'PDF') + ' · ' + status + ' · captured ' + nativeCount;
+  renderTabletStatus();
+};
+window.mnInkNativeXY = function (pos) {
+  var r = nativeViewport;
+  if (!pos || !r || !(r.width > 0 && r.height > 0 && r.winWidth > 0 && r.winHeight > 0) ||
+      !Number.isFinite(pos.u) || !Number.isFinite(pos.v) || !(pos.w > 0 && pos.h > 0) ||
+      Math.abs((pos.w / pos.h) / (r.winWidth / r.winHeight) - 1) > 0.015) return null;
+  return { x: (pos.u * r.winWidth - r.x) * W / r.width, y: (pos.v * r.winHeight - r.y) * H / r.height };
+};
+window.mnInkNativeInside = function (p) {
+  return !leavingPage && !document.hidden && p.x >= 0 && p.y >= 0 && p.x < W && p.y < H &&
+    document.elementFromPoint(p.x, p.y) === cv;
+};
+window.mnInkNativeCheck = function (pos, inverted) {
+  var p = window.mnInkNativeXY(pos);
+  if (!p) return 'waiting for window geometry';
+  if (p.x < 0 || p.y < 0 || p.x >= W || p.y >= H) return 'outside active pane';
+  if (!window.mnInkNativeInside(p)) return 'over a control';
+  if (penId !== null || touches.size || leavingPage) return 'another pointer is active';
+  if (!inverted && !activeSlot() && prefs.tool !== 'eraser' && prefs.tool !== 'shape') return 'drawing tool inactive';
+  return null;
+};
+window.mnInkNativeRequest = function (id, pos) {
+  send({ t: 'nativeHit', id: id, u: pos.u, v: pos.v, w: pos.w, h: pos.h });
+};
+window.mnInkNativeEvent = function (phase, p, sample, id) {
+  var pointer = -id;
+  if (phase !== 'down' && penId !== pointer) return;
+  var e = { type: 'pointer' + phase, pointerId: pointer, pointerType: 'pen',
+    clientX: p.x, clientY: p.y, pressure: sample.pressure, button: sample.eraser ? 5 : 0,
+    buttons: phase === 'down' || phase === 'move' ? (sample.eraser ? 32 : 1) : 0 };
+  replayEvent = e; replaySample = sample;
+  try {
+    if (phase === 'down') canvasDown(e);
+    else if (phase === 'move') canvasMove(e, [], []);
+    else endPointer(e, phase === 'cancel');
+  } finally { replayEvent = null; replaySample = null; }
+};
 function reportTabletInput(e, input) {
   if (!prefs.tabletDiagnostics) return;
   var p = input.pressure === null ? e.pressure : input.pressure;
@@ -892,9 +938,10 @@ function reportTabletInput(e, input) {
   tabletRange.max = Math.max(p, tabletRange.max);
   var state = window.mnTabletBridgeState ? ' · link ' + window.mnTabletBridgeState() : '';
   if (window.mnTabletPacketStatus && input.source !== 'native') state += ' · ' + window.mnTabletPacketStatus();
-  tabletReadout.textContent = 'Web ' + e.pointerType + ' ' + e.pressure.toFixed(2) + ' · ' +
+  tabletText = (e === replayEvent ? 'Tablet ' : 'Web ') + e.pointerType + ' ' + e.pressure.toFixed(2) + ' · ' +
     input.source + ' ' + tabletRange.min.toFixed(2) + '–' + tabletRange.max.toFixed(2) +
     ' · ' + (input.inverted ? 'eraser' : 'tip') + ' · buttons ' + e.buttons + state;
+  renderTabletStatus();
 }
 
 function gestureInfo() {
@@ -940,17 +987,29 @@ function consumeTap(x, y) {
 // their matching tablet samples arrive. Capture and sample lists belong to
 // this DOM dispatch, even if the drawing callback runs a few ms later.
 function onCanvasPointer(type, handle) {
-  cv.addEventListener(type, function (e) {
+  function receive(e) {
     if (leavingPage) return;
     if (type === 'pointerdown') {
       queuedReleases.delete(e.pointerId);
       e.preventDefault();
-      if (e.pointerType !== 'mouse' || e.button === 0 || e.button === 5) cv.setPointerCapture(e.pointerId);
+      if (e.pointerType !== 'mouse' || e.button === 0 || e.button === 5) {
+        // Some pen events carry a pointer id the host has already released.
+        // Capture is only needed for events that move beyond the canvas.
+        try {
+          cv.setPointerCapture(e.pointerId);
+          uncapturedPointers.delete(e.pointerId);
+        } catch (_) {
+          uncapturedPointers.add(e.pointerId);
+        }
+      }
     }
     var coalesced = type === 'pointermove' && e.getCoalescedEvents ? e.getCoalescedEvents() : [];
     var forecast = type === 'pointermove' && e.getPredictedEvents ? e.getPredictedEvents() : [];
     var epoch = inputEpoch, release = type === 'pointerup' || type === 'pointercancel';
-    if (release) queuedReleases.add(e.pointerId);
+    if (release) {
+      queuedReleases.add(e.pointerId);
+      uncapturedPointers.delete(e.pointerId);
+    }
     var deliver = function () {
       if (epoch !== inputEpoch) return;
       if (release) queuedReleases.delete(e.pointerId);
@@ -958,10 +1017,14 @@ function onCanvasPointer(type, handle) {
     };
     if (window.mnTabletDispatchEvent) window.mnTabletDispatchEvent(e, deliver);
     else deliver();
-  });
+  }
+  cv.addEventListener(type, receive);
+  if (type !== 'pointerdown') window.addEventListener(type, function (e) {
+    if (e.target !== cv && uncapturedPointers.has(e.pointerId)) receive(e);
+  }, true);
 }
 
-onCanvasPointer('pointerdown', function (e) {
+function canvasDown(e) {
   hidePaste();
   var input = tabletInput(e);
   if (popover) {
@@ -987,7 +1050,8 @@ onCanvasPointer('pointerdown', function (e) {
   }
   if (e.pointerType === 'mouse' && e.button !== 0 && !input.inverted) return;
   beginDrawingContact(e, input);
-});
+}
+onCanvasPointer('pointerdown', canvasDown);
 
 function beginDrawingContact(e, input) {
   var x = e.clientX, y = e.clientY;
@@ -1015,7 +1079,7 @@ function beginDrawingContact(e, input) {
   schedule();
 }
 
-onCanvasPointer('pointermove', function (e, coalesced, forecast) {
+function canvasMove(e, coalesced, forecast) {
   var x = e.clientX, y = e.clientY;
   if (e.pointerType === 'pen' && (e.buttons || e.pressure > 0)) penAt = performance.now(); // touching, not hovering
   if (possibleTabletTouch && possibleTabletTouch.pointerId === e.pointerId && touches.size === 1) {
@@ -1087,7 +1151,8 @@ onCanvasPointer('pointermove', function (e, coalesced, forecast) {
     });
   }
   schedule();
-});
+}
+onCanvasPointer('pointermove', canvasMove);
 
 function endTouch(e, cancelled) {
   if (palms.delete(e.pointerId)) return;
@@ -1148,6 +1213,7 @@ function cancelCanvasContact() {
   possibleTabletTouch = null;
   inputEpoch++;
   queuedReleases.clear();
+  uncapturedPointers.clear();
   if (penId !== null) endPointer({pointerId: penId, pointerType: 'pen'}, true);
 }
 window.mnTabletCancelContact = function (lifted) {
@@ -1164,7 +1230,7 @@ window.addEventListener('blur', cancelCanvasContact);
 document.addEventListener('visibilitychange', function () { if (document.hidden) cancelCanvasContact(); });
 cv.addEventListener('lostpointercapture', function (e) {
   // An implicit loss follows a real pointerup. Let its queued delivery commit.
-  if (e.pointerId === penId && !queuedReleases.has(e.pointerId)) cancelCanvasContact();
+  if (e.pointerId === penId && !uncapturedPointers.has(e.pointerId) && !queuedReleases.has(e.pointerId)) cancelCanvasContact();
 });
 cv.addEventListener('pointerleave', function () { if (cursor && penId === null) { cursor = null; schedule(); } });
 cv.addEventListener('dblclick', function (e) {
@@ -2523,6 +2589,7 @@ window.ink = {
   },
   init: function (o) {
     merge(o.prefs);
+    nativeViewport = o.nativeViewport || null;
     macToolbar = !!o.macHost;
     setToolbarInsets(o.toolbarInsets);
     tabletReadout.hidden = !prefs.tabletDiagnostics;
@@ -2545,6 +2612,11 @@ window.ink = {
     drawGrid();
     schedule();
     if (o.storage === 'file') toast('提示：没找到可复用的隐藏笔记，笔迹暂存在本机文件里');
+  },
+  nativeViewport: function (r) { nativeViewport = r; },
+  nativeHit: function (o) {
+    if (o && o.viewport) nativeViewport = o.viewport;
+    if (window.mnTabletNativeHit) window.mnTabletNativeHit(o);
   },
   toolbarInsets: setToolbarInsets,
   setView: function (v) {

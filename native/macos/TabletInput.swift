@@ -1,13 +1,112 @@
 import AppKit
 import CoreGraphics
 
-// Only fields needed for inking leave the helper. Coordinates and device IDs stay off the wire.
+// Global coordinates, device and window IDs never leave the helper.
+struct PenWindowPosition: Encodable {
+    let u: Double
+    let v: Double
+    let w: Double
+    let h: Double
+}
+
 struct PenSample: Encodable {
     var t: Double
     var pressure: Double
     var eraser: Bool
     var contact: Bool
     var phase: String
+    var pos: PenWindowPosition? = nil
+}
+
+struct TargetPenWindow: Equatable {
+    let id: CGWindowID
+    let bounds: CGRect  // WindowServer coordinates, in points, origin at main display's top-left.
+    var coveringWindows: [CGRect] = []
+
+    static func frontmost(for pid: pid_t) -> TargetPenWindow? {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                        kCGNullWindowID) as? [[String: Any]] else { return nil }
+        let normal = Int(CGWindowLevelForKey(.normalWindow))
+        for (index, win) in windows.enumerated() {
+            guard win[kCGWindowOwnerPID as String] as? Int == Int(pid),
+                  win[kCGWindowLayer as String] as? Int == normal,
+                  let alpha = win[kCGWindowAlpha as String] as? Double, alpha > 0 else { continue }
+            guard let id = win[kCGWindowNumber as String] as? CGWindowID,
+                  let dict = win[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict),
+                  bounds.width > 0, bounds.height > 0 else { return nil }
+            // On some external displays AppKit cannot provide a hit window.
+            // Retain only the overlap with visible windows ordered ABOVE this
+            // one. Discard the list and metadata after building the rectangles.
+            var covers: [CGRect] = []
+            for above in windows[..<index] {
+                guard let opacity = above[kCGWindowAlpha as String] as? Double, opacity > 0,
+                      let position = above[kCGWindowBounds as String] as? NSDictionary,
+                      let frame = CGRect(dictionaryRepresentation: position) else { continue }
+                let isCursor = above[kCGWindowLayer as String] as? Int == Int(CGWindowLevelForKey(.cursorWindow)) &&
+                               above[kCGWindowOwnerName as String] as? String == "Window Server"
+                let overlap = frame.intersection(bounds)
+                if !isCursor && !overlap.isEmpty { covers.append(overlap) }
+            }
+            return TargetPenWindow(id: id, bounds: bounds, coveringWindows: covers)
+        }
+        return nil
+    }
+
+    static func hit(at point: CGPoint, event: CGEvent? = nil) -> CGWindowID? {
+        if let event, [.leftMouseDown, .leftMouseDragged, .mouseMoved].contains(event.type) {
+            let target = event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent)
+            if target > 0 { return CGWindowID(exactly: target) }
+        }
+        // AppKit's click hit-test ignores noninteractive cursor / HUD windows
+        // and includes other apps, menus and popovers that actually receive clicks.
+        let appKitPoint = NSPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
+        let number = NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0)
+        return number > 0 ? CGWindowID(exactly: number) : nil
+    }
+
+    func receives(_ point: CGPoint, hit: CGWindowID?) -> Bool {
+        guard bounds.contains(point) else { return false }
+        if let hit, hit != 0 { return hit == id }
+        return !coveringWindows.contains(where: { $0.contains(point) })
+    }
+}
+
+struct PenContactRoute {
+    private(set) var window: TargetPenWindow?
+    private var lastCheck = 0.0
+
+    mutating func reset() { window = nil }
+
+    static func permits(type: NSEvent.EventType, flags: CGEventFlags, buttons: Int64) -> Bool {
+        let shortcuts: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn]
+        guard flags.intersection(shortcuts).isEmpty, buttons & ~Int64(NSEvent.ButtonMask.penTip.rawValue) == 0 else {
+            return false
+        }
+        return type == .tabletPoint || type == .leftMouseDown || type == .leftMouseDragged || type == .mouseMoved
+    }
+
+    mutating func position(for sample: PenSample, at point: CGPoint, allowed: Bool, now: Double,
+                           hit: () -> CGWindowID?, front: () -> TargetPenWindow?) -> PenWindowPosition? {
+        guard allowed, sample.contact, point.x.isFinite, point.y.isFinite else { reset(); return nil }
+        if sample.phase == "down" {
+            window = front()
+            lastCheck = now
+        }
+        guard var active = window else { return nil }
+        // Check the actual hit on each sample. Re-read window order and bounds
+        // at most ten times a second during this contact; stop if it moved.
+        if now - lastCheck >= 0.1 {
+            lastCheck = now
+            guard let fresh = front(), fresh.id == active.id, fresh.bounds == active.bounds else { reset(); return nil }
+            active = fresh
+            window = fresh
+        }
+        guard active.receives(point, hit: hit()) else { reset(); return nil }
+        let r = active.bounds
+        return PenWindowPosition(u: (point.x - r.minX) / r.width, v: (point.y - r.minY) / r.height,
+                                 w: r.width, h: r.height)
+    }
 }
 
 enum TabletUpdate {
@@ -107,6 +206,7 @@ struct TabletInput {
 final class PenMonitor {
     private let onUpdate: (TabletUpdate) -> Void
     private var input = TabletInput()
+    private var route = PenContactRoute()
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var observers: [NSObjectProtocol] = []
@@ -153,6 +253,7 @@ final class PenMonitor {
                 let monitor = Unmanaged<PenMonitor>.fromOpaque(context).takeUnretainedValue()
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     monitor.input.clear()
+                    monitor.route.reset()
                     monitor.onUpdate(.reset)
                     if let tap = monitor.tap { CGEvent.tapEnable(tap: tap, enable: true) }
                 } else {
@@ -183,6 +284,7 @@ final class PenMonitor {
         observers.removeAll()
         focusedPID = nil
         input.clear()
+        route.reset()
     }
 
     private func refreshFocus() {
@@ -191,6 +293,7 @@ final class PenMonitor {
         let current = sessionActive && targets.contains(id) ? app?.processIdentifier : nil
         if current != focusedPID {
             input.clear()
+            route.reset()
             onUpdate(.reset)
             focusedPID = current
         }
@@ -199,7 +302,32 @@ final class PenMonitor {
     private func receive(_ event: CGEvent) {
         guard let focusedPID, workspace.frontmostApplication?.processIdentifier == focusedPID else { return }
         let destination = event.getIntegerValueField(.eventTargetUnixProcessID)
-        guard destination <= 0 || destination == Int64(focusedPID) else { return }
-        if let ev = NSEvent(cgEvent: event), let update = input.read(ev) { onUpdate(update) }
+        guard destination <= 0 || destination == Int64(focusedPID) else {
+            if route.window != nil {
+                route.reset()
+                onUpdate(.reset)
+            }
+            return
+        }
+        guard let ev = NSEvent(cgEvent: event) else { return }
+        let allowed = PenContactRoute.permits(type: ev.type, flags: event.flags,
+                                               buttons: event.getIntegerValueField(.tabletEventPointButtons))
+        // Some drivers interleave ordinary mouse / auxiliary button events
+        // while the pen is down. An auxiliary click must end positional input
+        // even if TabletInput itself has no pressure update for that event.
+        if route.window != nil && !allowed && ev.type != .leftMouseUp {
+            route.reset()
+        }
+        guard let update = input.read(ev) else { return }
+        switch update {
+        case .sample(var sample):
+            let point = event.location
+            sample.pos = route.position(for: sample, at: point, allowed: allowed, now: ProcessInfo.processInfo.systemUptime,
+                                        hit: { TargetPenWindow.hit(at: point, event: event) }, front: { TargetPenWindow.frontmost(for: focusedPID) })
+            onUpdate(.sample(sample))
+        case .reset, .mouseReset:
+            route.reset()
+            onUpdate(update)
+        }
     }
 }

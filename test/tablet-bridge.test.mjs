@@ -31,12 +31,12 @@ function fixture() {
     }
     now = to;
   }
-  function packet(phase, at, pressure, eraser = false) {
-    message({ t: origin + at, pressure, eraser, phase, contact: phase === 'down' || phase === 'move' });
+  function packet(phase, at, pressure, eraser = false, pos) {
+    message({ t: origin + at, pressure, eraser, phase, pos, contact: phase === 'down' || phase === 'move' });
   }
   const read = [];
-  function pointer(type, kind, id = 1, isPrimary = true, buttons = 1) {
-    const e = { type: 'pointer' + type, pointerType: kind, timeStamp: now, pointerId: id, isPrimary, buttons };
+  function pointer(type, kind, id = 1, isPrimary = true, buttons = 1, x = 150, at = now) {
+    const e = { type: 'pointer' + type, pointerType: kind, timeStamp: at, pointerId: id, isPrimary, buttons, clientX: x, clientY: 100 };
     window.mnTabletDispatchEvent(e, () => {
       const sample = window.mnTabletSampleForEvent(e);
       read.push(sample ? [sample.pressure, sample.eraser] : null);
@@ -44,7 +44,7 @@ function fixture() {
   }
   const resets = [];
   window.mnTabletCancelContact = lifted => resets.push(lifted);
-  return { advance, packet, pointer, read, resets, reset: () => message({ reset: true }) };
+  return { window, advance, packet, pointer, read, resets, reset: () => message({ reset: true }) };
 }
 
 for (const kind of ['pen', 'mouse', 'touch']) {
@@ -103,4 +103,76 @@ test('proximity exit distinguishes a confirmed tip-up from an interrupted stroke
     b.reset();
     assert.deepEqual(b.resets, [lifted]);
   }
+});
+
+function positioned() {
+  const b = fixture(), w = b.window;
+  const requests = [], emitted = [], status = [];
+  w.mnInkNativeXY = p => ({ x: p.u * p.w, y: p.v * p.h });
+  w.mnInkNativeCheck = () => null;
+  w.mnInkNativeInside = () => true;
+  w.mnInkNativeStatus = text => status.push(text);
+  w.mnInkNativeRequest = id => requests.push(id);
+  w.mnInkNativeEvent = (phase, p, sample, id) => emitted.push([phase, id, p.x, sample.pressure, sample.eraser]);
+  function sample(phase, at, x, pressure = 0.5, eraser = false) {
+    b.advance(at);
+    b.packet(phase, at, pressure, eraser, x == null ? null : { u: x / 1000, v: 0.2, w: 1000, h: 500 });
+  }
+  return { ...b, sample, requests, emitted, status, approve: (id, ok = true) => w.mnTabletNativeHit({ id, ok }) };
+}
+
+test('native-only ink replays the buffered tip-down, pressure and lift after both hit tests', () => {
+  const b = positioned();
+  b.sample('down', 10, 150, 0.09);
+  b.sample('move', 20, 154, 0.92);
+  b.sample('up', 28, null, 0);
+  b.reset(); // proximity exit after the tip-up
+  b.advance(40);
+  assert.deepEqual(b.requests, [1]);
+  assert.deepEqual(b.emitted, []);
+  b.approve(1); b.approve(1);
+  assert.deepEqual(b.emitted, [['down', 1, 150, 0.09, false], ['move', 1, 154, 0.92, false], ['up', 1, 154, 0.92, false]]);
+});
+
+test('denied or newly covered targets never receive native ink; ordered dots retain their own brush tip', () => {
+  const b = positioned();
+  b.sample('down', 10, 150); b.sample('up', 20, null);
+  b.sample('down', 35, 170, 0.42, true); b.sample('up', 45, null);
+  b.advance(80);
+  b.approve(2); // out-of-order reply
+  assert.deepEqual(b.emitted, []);
+  b.approve(1, false);
+  assert.deepEqual(b.emitted, [['down', 2, 170, 0.42, true], ['up', 2, 170, 0.42, true]]);
+  b.sample('down', 100, 210); b.advance(131);
+  b.window.mnInkNativeCheck = () => 'over a control'; b.approve(3);
+  assert.equal(b.emitted.length, 2);
+});
+
+test('DOM wins while waiting for hit approval; late matching pen delivery cannot double the fallback', () => {
+  const b = positioned();
+  b.sample('down', 10, 150); b.advance(31); b.pointer('down', 'pen');
+  b.approve(1); b.sample('up', 35, null); b.pointer('up', 'pen');
+  assert.equal(b.emitted.length, 0);
+  b.sample('down', 80, 150); b.advance(108); b.approve(2);
+  const before = b.read.length;
+  b.pointer('down', 'pen', 7, true, 1, 150, 80);
+  b.pointer('move', 'pen', 7); b.pointer('up', 'pen', 7);
+  assert.equal(b.read.length, before);
+  b.sample('up', 112, null);
+  b.pointer('down', 'mouse', 1, true, 1, 450); b.advance(150);
+  assert.equal(b.read.length, before + 1);
+  assert.equal(b.read.at(-1), null);
+  assert.deepEqual(b.emitted.map(row => row[0]), ['down', 'up']);
+});
+
+test('leaving the eligible window ends at the last good contact; incomplete input can be cancelled', () => {
+  const b = positioned();
+  b.sample('down', 10, 150); b.advance(40); b.approve(1);
+  b.sample('move', 42, 200); b.sample('move', 44, null);
+  b.sample('move', 50, 250); b.sample('up', 55, null);
+  b.sample('down', 72, 150); b.advance(95); b.approve(2); b.reset();
+  b.sample('down', 110, null); b.sample('move', 112, 300); b.sample('up', 120, null);
+  assert.deepEqual(b.emitted.map(([phase, id, x]) => [phase, id, x]),
+    [['down', 1, 150], ['move', 1, 200], ['up', 1, 200], ['down', 2, 150], ['cancel', 2, 150]]);
+  assert.deepEqual(b.requests, [1, 2]);
 });

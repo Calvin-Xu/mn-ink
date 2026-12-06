@@ -54,7 +54,7 @@ function inkOpenOverlay(addon, wanted) {
   web.delegate = delegate;
   ctx.host.superview.insertSubviewAboveSubview(web, ctx.host);
   var macHost = Application.sharedInstance().osType === 2;
-  INK_UI = { web: web, delegate: delegate, addon: addon, pageId: inkNewId(), lastSeq: 0, surface: surface,
+  INK_UI = { web: web, delegate: delegate, addon: addon, pageId: inkNewId(), lastSeq: 0, surface: surface, macHost: macHost,
     macCapsule: macHost && parseInt(inkApp().appVersion, 10) >= 5 };
   var html = INK_PAGE_HTML.replace('/*@@TABLET_HOST@@*/ true', String(macHost))
     .replace('/*@@INK_PAGE_ID@@*/ null', JSON.stringify(INK_UI.pageId));
@@ -114,6 +114,14 @@ function inkLayoutOverlay(addon) {
     return;
   }
   INK_UI.web.frame = views.active.host.frame;
+  if (INK_UI.macHost && INK_UI.ready) {
+    var viewport = inkNativeViewport(INK_UI);
+    var signature = JSON.stringify(viewport);
+    if (signature !== INK_UI.viewportSignature) {
+      INK_UI.viewportSignature = signature;
+      inkCall('nativeViewport', viewport);
+    }
+  }
   if (INK_UI.macCapsule) {
     var insets = inkToolbarInsets(INK_UI.web);
     if (!INK_UI.insets || INK_UI.insets.top !== insets.top || INK_UI.insets.bottom !== insets.bottom ||
@@ -122,6 +130,50 @@ function inkLayoutOverlay(addon) {
       inkCall('toolbarInsets', insets);
     }
   }
+}
+
+// Quartz positions are relative to the front Mac window. Catalyst exposes
+// the drawing page in UIKit window points, including the embedded WebKit inset.
+function inkNativeViewport(ui) {
+  if (!ui.macHost) return null;
+  var input = inkInputView(ui), win = ui.web.window;
+  if (!input || !win || !input.convertRectToView) return null;
+  var rect = input.convertRectToView(input.bounds, win), bounds = win.bounds;
+  if (!rect || rect.width <= 0 || rect.height <= 0 || bounds.width <= 0 || bounds.height <= 0) return null;
+  return { x: rect.x - bounds.x, y: rect.y - bounds.y, width: rect.width, height: rect.height,
+    winWidth: bounds.width, winHeight: bounds.height };
+}
+
+// The helper can see a tip event even when Catalyst never gives WebKit a
+// pointerdown. Only start that stroke if UIKit routes this point into this
+// overlay. The drawing page checks its canvas separately from its toolbar.
+function inkNativeHit(ui, m) {
+  var reply = { id: m.id, ok: false, viewport: inkNativeViewport(ui), reason: 'Window unavailable' };
+  var v = reply.viewport, win = ui.web.window;
+  if (!v || !win || !win.hitTestWithEvent) return reply;
+  if (!(m.u >= 0 && m.u < 1 && m.v >= 0 && m.v < 1 &&
+      Math.abs(m.w - v.winWidth) <= 1 && Math.abs(m.h - v.winHeight) <= 1)) return reply;
+  var x = m.u * v.winWidth, y = m.v * v.winHeight;
+  if (x < v.x || x >= v.x + v.width || y < v.y || y >= v.y + v.height) {
+    reply.reason = 'Outside the selected pane';
+    return reply;
+  }
+  var focused = inkApp().focusWindow;
+  if (typeof focused === 'function') focused = focused.call(inkApp());
+  if ((focused && focused !== win) || win.isKeyWindow === false || win.keyWindow === false) {
+    reply.reason = 'Study window is inactive';
+    return reply;
+  }
+  var at = win.hitTestWithEvent({ x: x + win.bounds.x, y: y + win.bounds.y }, null);
+  for (var view = at; view; view = view.superview) {
+    if (view === ui.web) {
+      reply.ok = true;
+      delete reply.reason;
+      return reply;
+    }
+  }
+  reply.reason = 'Over a MarginNote control';
+  return reply;
 }
 
 // MN5's floating header and tool capsule, including their grab handles, occupy
@@ -215,14 +267,21 @@ function inkHandleMsg(views, m) {
     case 'ready': {
       var cards = inkCardRects(views);
       INK_CARDS_SIG = cards.join(',');
+      var viewport = inkNativeViewport(INK_UI);
+      INK_UI.ready = true;
+      INK_UI.viewportSignature = JSON.stringify(viewport);
       inkCall('init', {
         prefs: inkLoadPrefs(), view: inkViewInfo(views), state: inkHistoryState(), nodes: inkSnapNodes(views),
         surface: INK_UI.surface, surfaces: { map: !!views.map, doc: !!views.doc }, clip: !!(INK_CLIP && INK_CLIP.length),
         storage: INK_STORE && INK_STORE.file ? 'file' : 'notebook', version: INK_VERSION, layers: inkLayersInfo(),
-        cards: cards, macHost: inkApp().osType === 2, toolbarInsets: INK_UI.macCapsule ? inkToolbarInsets(INK_UI.web) : null
+        cards: cards, macHost: INK_UI.macHost, nativeViewport: viewport,
+        toolbarInsets: INK_UI.macCapsule ? inkToolbarInsets(INK_UI.web) : null
       });
       break;
     }
+    case 'nativeHit':
+      inkCall('nativeHit', inkNativeHit(INK_UI, m));
+      break;
     case 'pick':
       inkCall('picked', inkPick(views, m));
       break;

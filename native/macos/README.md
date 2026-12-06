@@ -22,7 +22,9 @@ Build the add-on and helper together. They share a random local pairing key kept
 
 ## How it works
 
-The add-on takes each stroke's position from its own drawing view. On Mac, the helper reads pressure and transducer orientation from macOS tablet events. It sends timestamped samples over an authenticated WebSocket on IPv4 loopback while MN Ink is connected and MarginNote has focus. The helper uses a listen-only event tap for pointer and tablet events. Coordinates, keystrokes and document contents are excluded. Quit the helper from its pencil-tip menu.
+The add-on normally gets stroke positions from its drawing view. On Mac, MarginNote sometimes receives tablet contact without delivering a pen-down event to that view. In that case MN Ink can use the helper's positions to draw. Both the study window and the drawing page check that the pen landed on the active canvas before starting the stroke.
+
+The helper reads tablet events using a listen-only event tap. While MarginNote has focus, it sends pressure and eraser orientation over an authenticated local WebSocket. Contact on the front MarginNote window also includes a position relative to that window and its size. Pen hover carries no position. Quit the helper from its pencil-tip menu.
 
 When WebKit reports a genuine pen pointer, MN Ink can use its pressure and standard eraser-button flags directly. Ordinary mouse input retains MN Ink's simulated brush response. Direct Apple Pencil input on iPad uses the add-on alone.
 
