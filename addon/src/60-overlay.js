@@ -266,6 +266,10 @@ function inkReconcilePages(addon, views) {
 }
 
 function inkLayoutPage(ctx) {
+  if (INK_UI.ready && INK_UI.canTakeover !== inkCanTakeOverMNPen()) {
+    INK_UI.canTakeover = inkCanTakeOverMNPen();
+    inkCall('penTakeoverAvailable', INK_UI.canTakeover);
+  }
   var frame = ctx.host.frame, current = INK_UI.web.frame;
   if (!current || current.x !== frame.x || current.y !== frame.y ||
       current.width !== frame.width || current.height !== frame.height) INK_UI.web.frame = frame;
@@ -513,7 +517,9 @@ function inkHandleMsg(views, m) {
       INK_UI.viewportSignature = JSON.stringify(viewport);
       var initialView = inkViewInfo(views);
       INK_UI.viewSignature = JSON.stringify(initialView);
+      INK_UI.canTakeover = inkCanTakeOverMNPen();
       inkCall('init', {
+        canTakeover: INK_UI.canTakeover,
         prefs: inkLoadPrefs(), view: initialView, state: inkHistoryState(), nodes: inkSnapNodes(views),
         showToolbar: INK_UI === INK_TOOLBAR, pairedPanes: !!INK_UI.paired, surface: INK_UI.surface, surfaces: { map: !!views.map, doc: !!views.doc }, clip: !!(INK_CLIP && INK_CLIP.length),
         storage: INK_STORE && INK_STORE.file ? 'file' : 'notebook', version: INK_VERSION, layers: inkLayersInfo(),
@@ -546,6 +552,14 @@ function inkHandleMsg(views, m) {
     case 'cardDrawing':
       inkCall('cardDrawing', inkSelectionDrawing(views));
       break;
+    case 'copyNativeHandwriting': {
+      if (!INK_UI.macHost || INK_UI.surface !== 'map' || typeof m.id !== 'string') break;
+      var copy = { id: m.id };
+      try { copy.strokes = inkNativeHandwriting(views); }
+      catch (e) { copy.error = String(e.message || e); }
+      inkCall('nativeHandwriting', copy);
+      break;
+    }
     case 'createCard': {
       var cerr = inkCreateCard(views, m);
       if (cerr) inkCall('error', cerr);
@@ -718,13 +732,19 @@ function inkHandleMsg(views, m) {
         if (p !== source && p.ready) inkCall('tabletDiagnostics', p.tabletDiagnostics);
       });
       break;
-    case 'prefs':
-      inkSavePrefs(m.prefs);
-      var origin = INK_UI;
+    case 'prefs': {
+      var stored = inkLoadPrefs() || {};
+      // A newly installed or older fork may have no tool slots yet. The
+      // drawing page supplies its normalized starting values for that case.
+      var base = stored.slots ? stored : (m.seed || stored);
+      var next = Object.assign({}, base, m.prefs);
+      inkSavePrefs(next);
+      if ((stored.takeover !== false) !== (next.takeover !== false)) inkHookMNPens(INK_UI.addon, views);
       inkEachPage(function (p) {
-        if (origin !== p && p.ready) inkCall('prefs', m.prefs);
+        if (p.ready) inkCall('prefs', m.prefs);
       });
       break;
+    }
     case 'drained':
       INK_UI.drained = true;
       if (INK_CLOSING) inkRequestClose(INK_CLOSING.source, INK_CLOSING.nativePen);

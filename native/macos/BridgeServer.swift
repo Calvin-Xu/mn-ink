@@ -12,6 +12,10 @@ final class BridgeServer {
     private let token: String
     private var peers: [ObjectIdentifier: Peer] = [:]
     private let encoder = JSONEncoder()
+    private let drawingQueue = DispatchQueue(label: "io.github.calvin-xu.mnink.native-drawing", qos: .userInitiated)
+    private var copyingDrawing = false
+    var mayCopyNativeDrawing: () -> Bool = { false }
+    var writeNativeDrawing: ((Data) throws -> Void)?
     var prepareClient: (() -> Void)?
     private var monitoringStatus: [String: Bool] = [:]
     var onReady: (() -> Void)?
@@ -26,7 +30,7 @@ final class BridgeServer {
         }
         let ws = NWProtocolWebSocket.Options()
         ws.autoReplyPing = true
-        ws.maximumMessageSize = 1024
+        ws.maximumMessageSize = NativeHandwriting.messageLimit
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
@@ -88,7 +92,16 @@ final class BridgeServer {
                 self.read(from: peer)
                 return
             }
-            guard !peer.authenticated, metadata.opcode == .text, let data, data.count <= 1024,
+            guard metadata.opcode == .text, let data else {
+                self.remove(peer)
+                return
+            }
+            if peer.authenticated {
+                self.copyNativeDrawing(data, for: peer)
+                self.read(from: peer)
+                return
+            }
+            guard data.count <= 1024,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String],
                   let supplied = obj["token"], supplied == self.token else {
                 self.remove(peer)
@@ -98,10 +111,57 @@ final class BridgeServer {
             peer.authenticated = true
             var ready = self.monitoringStatus
             ready["ready"] = true
+            ready["nativeHandwriting"] = self.writeNativeDrawing != nil
             let readyData = try! self.encoder.encode(ready) // A dictionary of Booleans always encodes.
             self.send(readyData, to: peer)
             self.notifyClientCount()
             self.read(from: peer)
+        }
+    }
+
+    private func copyNativeDrawing(_ data: Data, for peer: Peer) {
+        // Only the paired page can send commands. Do not expose a pasteboard
+        // reader or write any clipboard type chosen by the client.
+        guard data.count <= NativeHandwriting.messageLimit,
+              let request = try? JSONDecoder().decode(NativeHandwriting.Envelope.self, from: data).copyNativeHandwriting,
+              NativeHandwriting.validID(request.id) else {
+            remove(peer)
+            return
+        }
+        func reply(_ count: Int? = nil, _ failure: Error? = nil) {
+            let result = NativeHandwriting.ResultMessage.Result(id: request.id, ok: failure == nil,
+                                                                 strokes: count, error: failure?.localizedDescription)
+            if let encoded = try? encoder.encode(NativeHandwriting.ResultMessage(nativeHandwritingResult: result)) {
+                send(encoded, to: peer)
+            }
+        }
+        guard let write = writeNativeDrawing, mayCopyNativeDrawing() else {
+            reply(nil, NativeHandwriting.Failure.inactive)
+            return
+        }
+        guard !copyingDrawing else {
+            reply(nil, NativeHandwriting.Failure.busy)
+            return
+        }
+        copyingDrawing = true
+        drawingQueue.async {
+            let drawing = Result { try NativeHandwriting.encode(request.strokes) }
+            DispatchQueue.main.async {
+                self.copyingDrawing = false
+                // A pane may have closed or lost focus while encoding its selection.
+                guard self.peers[ObjectIdentifier(peer)] === peer, peer.authenticated else { return }
+                guard self.mayCopyNativeDrawing() else {
+                    reply(nil, NativeHandwriting.Failure.inactive)
+                    return
+                }
+                do {
+                    let encoded = try drawing.get()
+                    try write(encoded.data)
+                    reply(encoded.count)
+                } catch {
+                    reply(nil, error)
+                }
+            }
         }
     }
 

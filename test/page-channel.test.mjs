@@ -20,7 +20,7 @@ function fixture() {
   const host = vm.createContext({
     INK_SEL: null, INK_HIDDEN: null, INK_MN_NATIVE: null,
     INK_PAGE_HTML: '/*@@INK_PAGE_ID@@*/ null',
-    inkLoadPrefs: () => ({ surface: 'map' }), inkSavePrefs: () => {},
+    inkLoadPrefs: () => ({ surface: 'map' }), inkSavePrefs: () => {}, inkCanTakeOverMNPen: () => false,
     inkNewId: () => 'page-' + ++id, INK_CLIP: null,
     inkHistoryState: () => ({ count: writes.length }), inkLayersInfo: () => ({}),
     inkSnapNodes: () => [], inkCardRects: () => [], inkSelectionInfo: () => ({}),
@@ -107,6 +107,24 @@ test('close waits for a queued stroke on the other pane', () => {
   assert.equal(doc.web.mounted || map.web.mounted, false);
 });
 
+test('native handwriting copy is map-only, preserves the selection and returns one reply per request', () => {
+  const { host, doc, map, send, events, writes } = fixture();
+  const selected = { ids: ['a'] };
+  host.INK_SEL = selected;
+  host.inkNativeHandwriting = views => {
+    assert.equal(views.active.kind, 'map');
+    return [{ ink: 'pen', pts: [0, 0, 0.5, 1, 1] }];
+  };
+  const msg = { t: 'copyNativeHandwriting', id: 'copy1' };
+  send(doc, 1, msg);
+  send(map, 1, msg);
+  send(map, 1, msg);
+  assert.equal(events.filter(e => e.code.includes('ink.nativeHandwriting(')).length, 1);
+  assert.ok(events.some(e => e.to === map.pageId && e.code.includes('"id":"copy1"')));
+  assert.deepEqual(writes, []);
+  assert.equal(host.INK_SEL, selected);
+});
+
 test('tool choice reaches the peer immediately and cross-pane undo updates both pages', () => {
   const { host, map, doc, events, writes, send } = fixture();
   send(doc, 1, { t: 'prefs', prefs: { tool: 'marker1' } });
@@ -122,6 +140,23 @@ test('tool choice reaches the peer immediately and cross-pane undo updates both 
     assert.ok(events.some(e => e.to === p.pageId && e.code.includes('ink.selection(null)')));
   }
   assert.equal(map.selection, null);
+});
+
+test('a peer with old starting preferences cannot restore pen takeover after a toolbar change', () => {
+  const { host, map, doc, send } = fixture();
+  const seed = { slots: [{ id: 'pen1' }], tool: 'pen1', takeover: true };
+  let saved = null;
+  const hooked = [];
+  host.inkLoadPrefs = () => saved;
+  host.inkSavePrefs = next => { saved = next; };
+  host.inkHookMNPens = () => hooked.push(saved.takeover);
+  send(map, 1, { t: 'prefs', prefs: { takeover: false }, seed });
+  send(doc, 1, { t: 'prefs', prefs: { tool: 'eraser' }, seed });
+  assert.equal(saved.takeover, false);
+  assert.equal(saved.tool, 'eraser');
+  assert.deepEqual(hooked, [false]);
+  send(map, 2, { t: 'prefs', prefs: { takeover: true } });
+  assert.deepEqual(hooked, [false, true]);
 });
 
 test('closing the split while a peer drains completes the session without mounting a new drawing page', () => {

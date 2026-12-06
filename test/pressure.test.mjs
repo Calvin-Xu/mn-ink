@@ -24,6 +24,33 @@ function width(outline) {
 }
 
 const line = pressure => Array.from({ length: 101 }, (_, i) => [2 * i, 0, pressure]);
+
+test('native copy exports independently editable map-unit paths at any zoom with pressure, tilt and card offsets', () => {
+  const world = vm.createContext({});
+  for (const file of ['addon/web/shared.js', 'addon/src/40-render.js', 'addon/src/50-ops.js']) {
+    vm.runInContext(fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8'), world);
+  }
+  const a = { tool: 'pen', b: 'fountain', w: 3, ps: 1, linearPressure: true,
+    pts: [10, 20, 0.15, 20, 30, 0.85], color: '#123456', tilt: [0, 0, 45, -15], tiltStrength: 1 };
+  const b = { tool: 'marker', w: 4, op: 0.5, pts: [5, 5, 0.5], color: '#ffffff' };
+  world.inkSelected = () => [a, b];
+  world.inkOrigin = s => s === a ? { x: 10, y: 40, s: 1 } : { x: 80, y: 125, s: 1 };
+  const before = JSON.stringify([a, b]), views = { active: { kind: 'map' } };
+  const strokes = world.inkNativeHandwriting(views);
+  assert.equal(strokes.length, 2);
+  assert.deepEqual(Array.from(strokes[0].pts.slice(0, 3)), [0, 0, 0.15]);
+  assert.deepEqual(Array.from(strokes[0].pts.slice(5, 8)), [10, 10, 0.85]);
+  assert.ok(strokes[0].pts[8] > strokes[0].pts[9] && strokes[0].pts[9] > strokes[0].pts[3]);
+  assert.deepEqual(Array.from(strokes[0].tilt), a.tilt);
+  assert.deepEqual(Array.from(strokes[1].pts), [65, 70, 0.5, 4, 4]);
+  assert.equal(strokes[1].ink, 'marker');
+  assert.equal(strokes[1].opacity, 0.18);
+  world.inkView = () => ({ z: 0.05, ox: 4000, oy: -10000 });
+  assert.equal(JSON.stringify(world.inkNativeHandwriting(views)), JSON.stringify(strokes));
+  assert.equal(JSON.stringify([a, b]), before);
+  b.dash = true;
+  assert.throws(() => world.inkNativeHandwriting(views), /虚线/);
+});
 function measured(pressure, sensitivity, brush = 'fountain') {
   return width(getStroke(line(pressure), ctx.inkFreehandOptions(brush, 2.2, false, false, sensitivity, true)));
 }

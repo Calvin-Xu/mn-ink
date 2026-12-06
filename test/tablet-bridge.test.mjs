@@ -11,12 +11,12 @@ const client = readFileSync(new URL('../addon/web/tablet-bridge.js', import.meta
 function fixture() {
   const origin = 1_900_000_000_000;
   let now = 0, serial = 0, peer;
-  const timers = new Map(), listeners = new Map();
+  const timers = new Map(), listeners = new Map(), sent = [];
   const window = { addEventListener() {} };
   vm.runInNewContext(client, {
     window, Event, document: { hidden: false, addEventListener(type, callback) { listeners.set(type, callback); } },
     Date: { now: () => origin + now }, performance: { now: () => now },
-    WebSocket: class { constructor() { peer = this; } send() {} },
+    WebSocket: class { constructor() { peer = this; } send(text) { sent.push(JSON.parse(text)); } },
     setTimeout(callback, delay) { timers.set(++serial, { at: now + delay, callback }); return serial; },
     clearTimeout(id) { timers.delete(id); },
   });
@@ -52,7 +52,8 @@ function fixture() {
       stopImmediatePropagation() { stopped = true; }, ...extra });
     return stopped;
   }
-  return { window, advance, packet, pointer, read, angles, resets, message, uiEvent, reset: () => message({ reset: true }) };
+  return { window, advance, packet, pointer, read, angles, resets, message, uiEvent, sent,
+    disconnect: () => peer.onclose(), reset: () => message({ reset: true }) };
 }
 
 test('a paired helper distinguishes permission from event tap availability and supports old status packets', () => {
@@ -65,6 +66,32 @@ test('a paired helper distinguishes permission from event tap availability and s
   assert.equal(window.mnTabletBridgeState(), 'tablet monitoring unavailable');
   message({ monitoring: true });
   assert.equal(window.mnTabletBridgeState(), 'connected');
+});
+
+test('native copy requires the authenticated capability and a user action, and reports only a matching acknowledgement', () => {
+  const { window: w, message, advance, disconnect, sent } = fixture(), control = {}, replies = [];
+  const click = { isTrusted: true, currentTarget: control };
+  w.mnInkCopyResult = reply => replies.push(reply);
+  assert.equal(w.mnTabletBeginHandwritingCopy(click, control), null);
+  message({ ready: true, nativeHandwriting: true });
+  assert.equal(w.mnTabletBeginHandwritingCopy({ ...click, isTrusted: false }, control), null);
+  const id = w.mnTabletBeginHandwritingCopy(click, control), strokes = [{ ink: 'pen', pts: [0, 0, 0.8, 2, 1] }];
+  w.mnTabletSendHandwriting({ id: 'wrong', strokes });
+  w.mnTabletSendHandwriting({ id, strokes });
+  w.mnTabletSendHandwriting({ id, strokes });
+  assert.deepEqual(sent, [{ copyNativeHandwriting: { id, strokes } }]);
+  message({ nativeHandwritingResult: { id: 'wrong', ok: true, strokes: 1 } });
+  assert.equal(replies.length, 0);
+  message({ nativeHandwritingResult: { id, ok: true, strokes: 1 } });
+  assert.equal(replies[0].ok, true);
+  const slow = w.mnTabletBeginHandwritingCopy(click, control);
+  advance(11000);
+  assert.equal(replies[1].id, slow);
+  assert.ok(replies[1].error);
+  const interrupted = w.mnTabletBeginHandwritingCopy(click, control);
+  disconnect();
+  assert.equal(replies[2].id, interrupted);
+  assert.equal(w.mnTabletCanCopyHandwriting(), false);
 });
 
 for (const kind of ['pen', 'mouse', 'touch']) {
@@ -240,6 +267,20 @@ test('a native-only toolbar tap activates on lift, after both host hit tests, ev
   b.approve(-1); b.approve(-1);
   assert.deepEqual(b.activations, ['tool']);
   assert.deepEqual(b.emitted, []);
+});
+
+test('an XPPen tap authorizes native copy only after both native hit tests pass', () => {
+  const b = positioned(), ids = [];
+  b.message({ ready: true, nativeHandwriting: true });
+  const button = { click() {
+    ids.push(b.window.mnTabletBeginHandwritingCopy({ isTrusted: false, currentTarget: button }, button));
+  } };
+  b.window.mnInkNativeControl = () => button;
+  b.sample('down', 10, 150); b.advance(31); b.approve(1);
+  b.sample('up', 60, null);
+  assert.deepEqual(ids, []);
+  b.approve(-1);
+  assert.equal(typeof ids[0], 'string');
 });
 
 test('real toolbar gestures take precedence, including click-only delivery and a late duplicate', () => {

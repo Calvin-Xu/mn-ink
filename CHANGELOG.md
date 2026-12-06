@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.12 — 2026-12-06 · macOS tablet fork
+
+- Copy a mind-map lasso selection as editable PencilKit handwriting. In MarginNote’s handwriting mode, right-click the destination on the mind map and choose **粘贴**. Each pen stroke keeps its color, pressure samples, and recorded tilt.
+- Persist pen-button preferences across pane switches and closing the toolbar. Show the takeover switch on layouts with a supported pen button and return the original action when takeover is off.
+
 ## v0.5.11 — 2026-12-06 · macOS tablet fork
 
 - Zoom the PDF or mind map under the pointer while MN Ink is open. The reader uses its own zoom limits and keeps the content under the pinch in place. Two-finger scrolling still pans.

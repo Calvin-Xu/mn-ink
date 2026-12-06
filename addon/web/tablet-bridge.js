@@ -11,6 +11,43 @@
   var samples = [], pending = [], stroke = null, sequence = 0, usedSequence = 0;
   var maxWait = 20, downTolerance = 45, moveTolerance = 55;
   var retryDelay = 500, packetCount = 0, lastPacket = null;
+  var nativeHandwriting = false, copyRequest = null, copySerial = 0, activatedControl = null;
+  window.mnTabletCanCopyHandwriting = function () { return nativeHandwriting && state === 'connected'; };
+
+  function finishCopy(result) {
+    if (!copyRequest || copyRequest.id !== result.id) return;
+    clearTimeout(copyRequest.timeout);
+    copyRequest = null;
+    if (window.mnInkCopyResult) window.mnInkCopyResult(result);
+  }
+
+  function setCopyCapability(enabled) {
+    nativeHandwriting = enabled;
+    if (!enabled && copyRequest) finishCopy({ id: copyRequest.id, error: '连接已断开，未收到复制确认' });
+    if (window.mnInkCopyCapabilityChanged) window.mnInkCopyCapabilityChanged();
+  }
+
+  window.mnTabletBeginHandwritingCopy = function (event, control) {
+    if (!window.mnTabletCanCopyHandwriting() || copyRequest || !event || !control ||
+        event.currentTarget !== control || !(event.isTrusted || activatedControl === control)) return null;
+    var id = String(++copySerial);
+    copyRequest = { id: id, sent: false, timeout: setTimeout(function () {
+      finishCopy({ id: id, error: '未收到复制确认，请检查平板桥接后重试' });
+    }, 10000) };
+    return id;
+  };
+
+  window.mnTabletSendHandwriting = function (drawing) {
+    if (!drawing || !copyRequest || drawing.id !== copyRequest.id || copyRequest.sent) return;
+    if (drawing.error) { finishCopy(drawing); return; }
+    try {
+      var frame = JSON.stringify({ copyNativeHandwriting: { id: drawing.id, strokes: drawing.strokes } });
+      // The wire format contains only ASCII keys, numbers and hex colours.
+      if (frame.length > 3 * 1024 * 1024) throw new Error('选区过大，请分批复制笔迹');
+      copyRequest.sent = true;
+      socket.send(frame);
+    } catch (e) { finishCopy({ id: drawing.id, error: String(e.message || e) }); }
+  };
   window.mnTabletBridgeState = function () {
     if (state !== 'connected' || monitoring) return state;
     if (permissionGranted === false) return 'needs Input Monitoring';
@@ -143,7 +180,10 @@
             c.control.dispatchEvent(new Event('input', { bubbles: true }));
             c.control.dispatchEvent(new Event('change', { bubbles: true }));
           }
-        } else c.control.click();
+        } else {
+          activatedControl = c.control;
+          try { c.control.click(); } finally { activatedControl = null; }
+        }
         continue;
       }
       if (!c.started) {
@@ -416,8 +456,16 @@
         permissionGranted = typeof data.inputMonitoringGranted === 'boolean' ? data.inputMonitoringGranted : null;
         if (!monitoring) reset(true);
       }
-      if (data.ready === true) { state = 'connected'; retryDelay = 500; return; }
+      if (data.ready === true) {
+        state = 'connected'; retryDelay = 500;
+        setCopyCapability(data.nativeHandwriting === true);
+        return;
+      }
       if (state !== 'connected') return;
+      if (data.nativeHandwritingResult) {
+        if (copyRequest && copyRequest.sent) finishCopy(data.nativeHandwritingResult);
+        return;
+      }
       if (data.reset === true) { reset(false); return; }
       if (!Number.isFinite(data.t) || Math.abs(Date.now() - data.t) > 1500 ||
           typeof data.contact !== 'boolean' || typeof data.eraser !== 'boolean' ||
@@ -452,6 +500,7 @@
       if (socket !== peer) return;
       socket = null;
       state = 'offline';
+      setCopyCapability(false);
       reset(true);
       if (!document.hidden) {
         clearTimeout(retryTimer);
@@ -466,6 +515,7 @@
     var peer = socket;
     socket = null;
     state = 'offline';
+    setCopyCapability(false);
     if (peer) peer.close();
     reset(true);
   }

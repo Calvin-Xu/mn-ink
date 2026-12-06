@@ -13,7 +13,7 @@
 
 var INK_TIMER = null;
 var INK_TICKS = 0;
-var INK_MN = { map: null, doc: null, at: 0 }; // found MarginNote tool buttons
+var INK_MN = { map: null, doc: null }; // found MarginNote tool buttons
 // With the takeover on, MarginNote's own action on its pen buttons (it enters
 // MarginNote's handwriting mode: zoom jump, its paper background, its tool
 // picker) is taken off, so the button only toggles MN Ink. Kept here to put
@@ -57,7 +57,7 @@ function inkTick(addon) {
   if (INK_PANES.map && INK_TICKS % 4 === 0) inkWithPage(INK_PANES.map, function () {
     inkPushCards(Object.assign({}, views, { active: views.map }), false);
   });
-  if (INK_UI) inkGuardMNPen(addon);
+  if (INK_UI) inkGuardMNPen(addon, true);
 }
 
 // ---- MarginNote's own tools ---------------------------------------------------
@@ -111,57 +111,102 @@ function inkTakeoverOn() {
   return !p || p.takeover !== false;
 }
 
+// MN5's immersive excerpt toolbar has a shared handwriting entry. Only a
+// concrete UIControl can be hooked. The scenario picker and the native pen,
+// lasso, and eraser inside handwriting mode must keep their own actions.
+function inkFindSharedPen(root) {
+  function walk(v, depth) {
+    if (v.hidden || v.alpha === 0 || depth > 18) return null;
+    if (v.allTargets && v.actionsForTargetForControlEvent && v.addTargetActionForControlEvents &&
+        v.removeTargetActionForControlEvents && v.sendActionsForControlEvents &&
+        String(inkMember(v, 'accessibilityIdentifier')) === 'pencil.tip') return v;
+    if (/^(MindMapCanvas|WKWebView|PDFPageScrollView|PKCanvasView)$/.test(inkClassName(v))) return null;
+    var children = v.subviews || [];
+    for (var i = 0; i < children.length; i++) {
+      var hit = walk(children[i], depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  return walk(root, 0);
+}
+
 function inkHookMNPens(addon, views) {
   var root = views.sc.view;
-  INK_MN.map = inkFindMapTools(root);
-  INK_MN.doc = inkFindDocTools(root);
+  var shared = parseInt(inkApp().appVersion, 10) >= 5 && inkFindSharedPen(root);
+  var tools = { map: null, doc: null };
+  if (shared) tools[views.map ? 'map' : 'doc'] = { pen: shared, hand: null, shared: true };
+  else {
+    if (views.map) tools.map = inkFindMapTools(root);
+    if (views.doc) tools.doc = inkFindDocTools(root);
+  }
   var take = inkTakeoverOn() && !INK_MN_NATIVE;
+  // Restore displaced buttons before hooking replacements. A recycled control
+  // may return on a different pane or after a toolbar temporarily disappears.
   ['map', 'doc'].forEach(function (k) {
-    var t = INK_MN[k];
+    var old = INK_MN_ORIG[k];
+    if (old && (!take || !tools[k] || old.pen !== tools[k].pen || old.addon !== addon)) inkRestoreMNActions(k);
+    INK_MN[k] = tools[k];
+  });
+  INK_MN.canTake = false;
+  ['map', 'doc'].forEach(function (k) {
+    var t = tools[k];
     if (!t) return;
-    var sel = k === 'map' ? 'onMNMapPen:' : 'onMNDocPen:';
     try {
-      t.pen.removeTargetActionForControlEvents(addon, sel, 1 << 6);
-      if (take) {
-        inkStripMNActions(k, t.pen);
-        t.pen.addTargetActionForControlEvents(addon, sel, 1 << 6);
-        t.pen.selected = !!INK_PANES[k];
-      } else {
-        inkRestoreMNActions(k);
-      }
+      if (take) inkHookMNButton(k, t.pen, addon);
+      if (take ? INK_MN_ORIG[k] : inkNativePenActions(t.pen).length) INK_MN.canTake = true;
     } catch (e) {
+      inkRestoreMNActions(k);
       inkLog('hook failed: ' + e);
     }
   });
 }
 
-// Take MarginNote's own target / actions off a pen button (remembered).
-function inkStripMNActions(k, pen) {
-  var o = INK_MN_ORIG[k];
-  if (o && o.pen !== pen) o = INK_MN_ORIG[k] = null; // a new button (view rebuilt)
+function inkCanTakeOverMNPen() {
+  return !!INK_MN.canTake;
+}
+
+function inkNativePenActions(pen) {
+  var pairs = [];
   var targets = pen.allTargets();
   var list = targets && targets.allObjects ? targets.allObjects() : [];
   list.forEach(function (x) {
     if (/^MNInk/.test(inkClassName(x))) return;
     var acts = pen.actionsForTargetForControlEvent(x, 1 << 6) || [];
-    if (!acts.length) return;
-    if (!o) o = INK_MN_ORIG[k] = { pen: pen, pairs: [] };
-    acts.forEach(function (a) {
-      o.pairs.push({ target: x, action: String(a) });
-      pen.removeTargetActionForControlEvents(x, String(a), 1 << 6);
-    });
+    acts.forEach(function (a) { pairs.push({ target: x, action: String(a) }); });
   });
+  return pairs;
+}
+
+function inkHookMNButton(k, pen, addon) {
+  var o = INK_MN_ORIG[k], pairs = inkNativePenActions(pen);
+  // SwiftUI actions and primary actions not exposed by MarginNote's bridge
+  // cannot be replaced. Leave those controls entirely under MarginNote.
+  if (!o && !pairs.length) return;
+  if (!o) o = INK_MN_ORIG[k] = { pen: pen, pairs: [], addon: addon, selected: pen.selected,
+    selector: k === 'map' ? 'onMNMapPen:' : 'onMNDocPen:' };
+  pairs.forEach(function (p) {
+    if (!o.pairs.some(function (q) { return p.target === q.target && p.action === q.action; })) o.pairs.push(p);
+    pen.removeTargetActionForControlEvents(p.target, p.action, 1 << 6);
+  });
+  if (!o.installed) {
+    pen.addTargetActionForControlEvents(addon, o.selector, 1 << 6);
+    o.installed = true;
+  }
+  pen.selected = !!INK_PANES[k];
 }
 
 function inkRestoreMNActions(k) {
   var o = INK_MN_ORIG[k];
   if (!o) return;
   INK_MN_ORIG[k] = null;
+  if (o.addon) o.pen.removeTargetActionForControlEvents(o.addon, o.selector, 1 << 6);
   o.pairs.forEach(function (p) {
     try {
       o.pen.addTargetActionForControlEvents(p.target, p.action, 1 << 6);
     } catch (e) {}
   });
+  if (o.selected != null) o.pen.selected = o.selected;
 }
 
 // "Use MarginNote's own pen" (to edit handwriting written with it): close MN
@@ -172,22 +217,35 @@ function inkUseMNPen(addon) {
   inkCloseOverlay();
   var views = inkSync(addon);
   if (!views) return;
-  INK_MN_NATIVE = { at: Date.now() };
+  INK_MN_NATIVE = { at: Date.now(), kind: kind };
   inkHookMNPens(addon, views);
-  var t = INK_MN[kind] || INK_MN.map || INK_MN.doc;
-  if (t) t.pen.sendActionsForControlEvents(1 << 6);
+  var t = inkNativeModeTools(kind);
+  if (t && t.pen.window && inkNativePenActions(t.pen).length) {
+    if (!t.pen.selected) t.pen.sendActionsForControlEvents(1 << 6);
+  } else {
+    inkHud(addon, '请在 MarginNote 工具栏点「手写」 · Choose Handwriting in the MarginNote toolbar', 4);
+  }
+}
+
+function inkNativeModeTools(kind) {
+  var t = INK_MN[kind], shared = INK_MN.map || INK_MN.doc;
+  return t || (shared && shared.shared ? shared : null);
 }
 
 function inkCheckMNNative(addon, views) {
-  if (!INK_MN_NATIVE || Date.now() - INK_MN_NATIVE.at < 2500) return;
-  var on = ['map', 'doc'].some(function (k) { return INK_MN[k] && INK_MN[k].pen.window && INK_MN[k].pen.selected; });
-  if (on) return;
+  if (!INK_MN_NATIVE) return;
+  var t = inkNativeModeTools(INK_MN_NATIVE.kind);
+  if (!t || !t.pen.window) { INK_MN_NATIVE.away = true; return; }
+  if (t.pen.selected) { INK_MN_NATIVE.wasSelected = true; return; }
+  // On MN5 the excerpt entry disappears throughout handwriting mode; on
+  // classic toolbars the button stays mounted and toggles its selected state.
+  if (Date.now() - INK_MN_NATIVE.at < 2500 || (!INK_MN_NATIVE.wasSelected && !(t.shared && INK_MN_NATIVE.away))) return;
   INK_MN_NATIVE = null;
   inkHookMNPens(addon, views);
 }
 
 // Back to MarginNote's selection tool if its pen is on.
-function inkGuardMNPen(addon) {
+function inkGuardMNPen(addon, observing) {
   if (INK_MN_NATIVE) return false;
   var switched = false;
   ['map', 'doc'].forEach(function (k) {
@@ -196,7 +254,12 @@ function inkGuardMNPen(addon) {
     // mode (its "selected" look is ours); pressing the already selected hand
     // would only open the hand's settings.
     if (INK_MN_ORIG[k] && INK_MN_ORIG[k].pen === (t && t.pen)) return;
-    if (t && t.pen.window && t.pen.selected && t.hand && t.hand.window && !t.hand.selected) {
+    if (!t || !t.pen.window || !t.pen.selected) return;
+    if (observing) {
+      // A user explicitly selected native ink while our surface was open.
+      // Drain pending strokes and give the canvas back to that tool.
+      if (INK_UI && !INK_CLOSING) inkRequestClose(INK_UI, false);
+    } else if (t.hand && t.hand.window && !t.hand.selected) {
       t.hand.sendActionsForControlEvents(1 << 6);
       switched = true;
     }
@@ -209,6 +272,7 @@ function inkOnMNPen(addon, kind) {
   if (!inkTakeoverOn() || INK_MN_NATIVE) return;
   NSTimer.scheduledTimerWithTimeInterval(0.05, false, function () {
     inkSafe(function () {
+      if (!inkTakeoverOn() || INK_MN_NATIVE || !INK_MN_ORIG[kind] || INK_MN_ORIG[kind].addon !== addon) return;
       inkGuardMNPen(addon);
       if (INK_UI) inkRequestClose(INK_UI, false);
       else inkOpenOverlay(addon, kind);
@@ -222,7 +286,7 @@ function inkMarkMNPens() {
   if (!inkTakeoverOn() || INK_MN_NATIVE) return;
   ['map', 'doc'].forEach(function (k) {
     var t = INK_MN[k];
-    if (t && t.pen.window) t.pen.selected = !!INK_PANES[k];
+    if (t && t.pen.window && INK_MN_ORIG[k]) t.pen.selected = !!INK_PANES[k];
   });
 }
 
@@ -256,6 +320,10 @@ function inkNotebookWillOpen(addon, topicid) {
 function inkNotebookWillClose(addon, topicid) {
   inkCloseOverlay();
   inkStopTimer();
+  inkRestoreMNActions('map');
+  inkRestoreMNActions('doc');
+  INK_MN = { map: null, doc: null };
+  INK_MN_NATIVE = null;
   inkCommit();
   inkTeardown();
   INK_STORE = null;

@@ -38,6 +38,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let server = try BridgeServer(port: port, token: token)
             self.server = server
+            server.mayCopyNativeDrawing = {
+                guard let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return false }
+                return PenMonitor.targetIdentifiers.contains(id)
+            }
+            server.writeNativeDrawing = { try NativeHandwriting.write($0, to: .general) }
             server.onReady = { [weak self] in self?.networkState = "Ready"; self?.refreshStatus() }
             server.onFailure = { [weak self] _ in self?.networkState = "Could not open local port"; self?.refreshStatus() }
             let monitor = PenMonitor { [weak server] update in server?.publish(update) }

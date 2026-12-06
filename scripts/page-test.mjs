@@ -218,6 +218,16 @@ const harness = `<script>
     function openSurface(kind, saved) {
       ink.init({ macHost: true, prefs: saved, toolbarInsets: shortPane, surface: kind, surfaces: { map: true, doc: true } });
     }
+    var originalCopyCapability = window.mnTabletCanCopyHandwriting;
+    window.mnTabletCanCopyHandwriting = function () { return false; };
+    openSurface('map');
+    var hiddenOffline = nativeCopyButton.hidden;
+    window.mnTabletCanCopyHandwriting = function () { return true; };
+    window.mnInkCopyCapabilityChanged();
+    var shownOnMap = !nativeCopyButton.hidden;
+    openSurface('doc');
+    out.nativeCopyScope = hiddenOffline && shownOnMap && nativeCopyButton.hidden;
+    window.mnTabletCanCopyHandwriting = originalCopyCapability;
     function drag(type, x, y) {
       grip.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 11, pointerType: 'pen',
         clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1 }));
@@ -604,13 +614,28 @@ const harness = `<script>
       JSON.stringify(retryBatches[0]) === JSON.stringify(retryBatches[1]) &&
       retryBatches[2].seq === retryBatches[1].seq + 1 &&
       retryBatches[2].msgs.length === 1 && retryBatches[2].msgs[0].pts[0] === 200;
+    ink.pairedPanes(false);
+    out.prefSwitchStart = __sent.length;
+    ink.penTakeoverAvailable(false);
+    out.takeoverUnavailableHidden = !buildSettingsPop().querySelector('[aria-label="接管 MN 自带的书写按钮"]');
+    ink.penTakeoverAvailable(true);
+    var toggle = buildSettingsPop().querySelector('[aria-label="接管 MN 自带的书写按钮"]');
+    tapEl(toggle);
+  });
+  later(20, function () {
+    out.takeoverSent = __sent.slice(out.prefSwitchStart).some(function (m) {
+      return m.t === 'prefs' && m.prefs.takeover === false;
+    });
     out.heldSwitchStart = __sent.length;
     stroke([[600, 600], [600.5, 600.5]], 'pen');
     out.heldBeforeSwitch = !!heldTap;
+    prefs.gridSnap = !prefs.gridSnap;
+    savePrefs();
     ink.drain();
   });
   later(30, function () {
     out.heldSwitch = __sent.slice(out.heldSwitchStart).map(function (m) { return m.t; });
+    out.drainedPrefKeys = Object.keys(__sent.slice(out.heldSwitchStart).find(function (m) { return m.t === 'prefs'; }).prefs);
   });
   run();
 })();
@@ -678,7 +703,11 @@ if (shot) {
     assert.deepEqual(result.seam, [[40, 20]]);
     assert.equal(result.retryStable, true);
     assert.equal(result.heldBeforeSwitch, true);
-    assert.deepEqual(result.heldSwitch, ['stroke', 'drained']);
+    assert.equal(result.takeoverSent, true);
+    assert.equal(result.takeoverUnavailableHidden, true);
+    assert.equal(result.nativeCopyScope, true);
+    assert.deepEqual(result.heldSwitch, ['stroke', 'prefs', 'drained']);
+    assert.deepEqual(result.drainedPrefKeys, ['gridSnap']);
     assert.equal(result.surfaceSwitch, false);
     assert.deepEqual(result.cancelStrokes, [true]);
     assert.match(result.tabletReadout, /Web mouse 0\.50 · native 0\.10–0\.90/);

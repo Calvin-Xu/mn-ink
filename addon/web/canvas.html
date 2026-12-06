@@ -200,6 +200,7 @@
   .float button { border: 0; background: transparent; height: 30px; padding: 0 9px; border-radius: 8px; font-size: 13px; white-space: nowrap; }
   .float button:active { background: var(--hover); }
   .float button.danger { color: var(--danger); }
+  #selbar { max-width: calc(100vw - 16px); flex-wrap: wrap; }
   #toast {
     position: fixed; left: 50%; top: 84px; transform: translateX(-50%); display: none; z-index: 20;
     padding: 8px 14px; border-radius: 10px; background: rgba(30, 30, 32, 0.88); color: #fff; font-size: 13px; max-width: 80vw; text-align: center;
@@ -219,6 +220,7 @@
 <div id="selbar" class="float">
   <button id="selCopy">拷贝</button><button id="selCut">剪切</button><button id="selDup">再制</button>
   <button id="selCard">转为卡片</button><button id="selBind">绑定到卡片</button>
+  <button id="selNativeCopy" title="Copy as native handwriting" hidden>复制为原生笔迹</button>
   <button id="selDelete" class="danger">删除</button><button id="selCancel">取消</button>
 </div>
 <div id="pastebar" class="float"><button id="pasteBtn">粘贴</button></div>
@@ -283,12 +285,13 @@ var hist = { canUndo: false, canRedo: false };
 var nodesCanvas = [];               // snap targets (surface units, flat)
 var cardsCanvas = null;             // mind map card frames [x, y, w, h, …]; null = unknown
 var surface = 'map', pairedPanes = false, toolbarSurface = 'map', toolbarSelection = false;
+var canTakeover = false;
 var layersInfo = { active: 'default', layers: [{ id: 'default', name: '默认图层', hidden: false, n: 0 }] };
 var hasClip = false;
 var prevTool = null;
 
 // Saved prefs from older versions (fixed pen + marker) become two tool slots.
-function merge(saved) {
+function merge(saved, fromStorage) {
   if (!saved) return;
   for (var k in DEFAULT_PREFS) {
     if (!(k in saved)) continue;
@@ -297,7 +300,7 @@ function merge(saved) {
       : d === null ? true : typeof v === typeof d && v !== null;
     if (ok) prefs[k] = v;
   }
-  if (!saved.slots && (saved.penColors || saved.brush)) {
+  if (fromStorage && !saved.slots && (saved.penColors || saved.brush)) {
     var pc = saved.penColors || DEFAULT_PREFS.penColors, mc = saved.markerColors || DEFAULT_PREFS.markerColors;
     var ps = saved.penSizes || SIZE_PRESETS.pen, ms = saved.markerSizes || SIZE_PRESETS.marker;
     prefs.slots = [
@@ -355,6 +358,7 @@ function send(m) {
     if (window.mnTabletFlushEvents) window.mnTabletFlushEvents();
     if (penId !== null) endPointer({ pointerId: penId, pointerType: 'pen' }, !active);
     flushHeldTap();
+    flushPrefs();
     leavingPage = true;
   }
   var last = queue[queue.length - 1];
@@ -927,7 +931,7 @@ window.mnInkNativeControl = function (p) {
   if (hit && hit.matches('input[type=range]:enabled') && hit.mnInkPreview && popover && popover.node.contains(hit)) return hit;
   if (!hit || hit.closest('input, textarea, select, [contenteditable]')) return null;
   var b = hit.closest('button:enabled');
-  return b && (bar.contains(b) || (popover && popover.node.contains(b))) ? b : null;
+  return b && (b === nativeCopyButton || bar.contains(b) || (popover && popover.node.contains(b))) ? b : null;
 };
 window.mnInkNativeCheck = function (pos, inverted) {
   var p = window.mnInkNativeXY(pos);
@@ -1919,11 +1923,30 @@ function setTool(t) {
   schedule();
 }
 
-var prefsTimer = 0;
-function savePrefs() {
+var prefsTimer = 0, prefsSeen = {}, prefsPending = {}, prefsSeed = null;
+function flushPrefs() {
   clearTimeout(prefsTimer);
-  if (pairedPanes) send({ t: 'prefs', prefs: prefs });
-  else prefsTimer = setTimeout(function () { send({ t: 'prefs', prefs: prefs }); }, 250);
+  if (!Object.keys(prefsPending).length) return;
+  var msg = { t: 'prefs', prefs: prefsPending };
+  if (prefsSeed) msg.seed = prefsSeed;
+  prefsPending = {};
+  prefsSeed = null;
+  send(msg);
+}
+
+function savePrefs() {
+  // Send only fields this page edited. The other pane can have a newer tool
+  // or takeover setting while our previous message is awaiting an ack.
+  Object.keys(prefs).forEach(function (key) {
+    var value = JSON.stringify(prefs[key]);
+    if (value !== prefsSeen[key]) {
+      prefsSeen[key] = value;
+      prefsPending[key] = JSON.parse(value);
+    }
+  });
+  clearTimeout(prefsTimer);
+  if (pairedPanes || 'takeover' in prefsPending) flushPrefs();
+  else prefsTimer = setTimeout(flushPrefs, 250);
 }
 
 var macToolbar = false;
@@ -2614,9 +2637,9 @@ function buildSettingsPop() {
   n.appendChild(prefToggle('双击卡片进入聚焦', '卡片上的单点会稍等约 0.3 秒再落笔', 'doubleTapFocus'));
   n.appendChild(prefToggle('手势', '双指轻点撤销，三指轻点重做', 'gestures'));
   n.appendChild(h4('与 MarginNote 融合'));
-  n.appendChild(prefToggle('接管 MN 自带的书写按钮', 'MN 的笔按钮变成 MN Ink 的开关，不再进入 MN 自带的书写模式', 'takeover'));
+  if (canTakeover) n.appendChild(prefToggle('接管 MN 自带的书写按钮', 'MN 的笔按钮变成 MN Ink 的开关，不再进入 MN 自带的书写模式', 'takeover'));
   var mnb = el('button', 'mini');
-  mnb.textContent = '暂时用 MN 自带笔（改以前的手写）';
+  mnb.textContent = canTakeover ? '暂时用 MN 自带笔' : '退出 MN Ink，切换到 MarginNote 手写';
   mnb.style.marginTop = '8px';
   tap(mnb, function () { closePopover(); send({ t: 'mnPen' }); });
   n.appendChild(mnb);
@@ -2700,6 +2723,24 @@ function openPalette(listKey, i, anchor) {
 // Selection bar / paste / toast
 // ===========================================================================
 var selbar = document.getElementById('selbar');
+var nativeCopyButton = document.getElementById('selNativeCopy');
+tap(nativeCopyButton, function (event) {
+  if (!sel || surface !== 'map' || nativeCopyButton.hidden || !window.mnTabletBeginHandwritingCopy) return;
+  var id = window.mnTabletBeginHandwritingCopy(event, nativeCopyButton);
+  if (!id) return;
+  nativeCopyButton.disabled = true;
+  send({ t: 'copyNativeHandwriting', id: id });
+});
+window.mnInkCopyCapabilityChanged = function () {
+  nativeCopyButton.hidden = surface !== 'map' || !macToolbar ||
+    !window.mnTabletCanCopyHandwriting || !window.mnTabletCanCopyHandwriting();
+  if (sel) showSelBar();
+};
+window.mnInkCopyResult = function (result) {
+  nativeCopyButton.disabled = false;
+  toast(result.ok === true ? '已复制 ' + result.strokes + ' 笔。切换到 MarginNote 手写，在脑图空白处右键选择“粘贴”' :
+    String(result.error || '未收到复制确认'));
+};
 tap(document.getElementById('selCopy'), function () { send({ t: 'copy' }); });
 tap(document.getElementById('selCut'), function () { send({ t: 'cut' }); });
 tap(document.getElementById('selDup'), function () { send({ t: 'duplicate' }); });
@@ -2725,7 +2766,7 @@ function showSelBar() {
   var y = b.y - 92;
   if (y < 8) y = b.y + b.h + 22;
   selbar.style.left = x + 'px';
-  selbar.style.top = y + 'px';
+  selbar.style.top = Math.max(8, Math.min(H - selbar.offsetHeight - 8, y)) + 'px';
 }
 
 var pastebar = document.getElementById('pastebar');
@@ -2774,7 +2815,10 @@ window.ink = {
     }
   },
   init: function (o) {
-    merge(o.prefs);
+    canTakeover = o.canTakeover === true;
+    merge(o.prefs, true);
+    Object.keys(prefs).forEach(function (key) { prefsSeen[key] = JSON.stringify(prefs[key]); });
+    prefsSeed = o.prefs && o.prefs.slots ? null : JSON.parse(JSON.stringify(prefs));
     nativePinchEnabled = !!o.nativePinch;
     nativeViewport = o.nativeViewport || null;
     macToolbar = !!o.macHost;
@@ -2788,6 +2832,7 @@ window.ink = {
     nodesCanvas = o.nodes || [];
     cardsCanvas = o.cards || null;
     surface = o.surface || 'map';
+    window.mnInkCopyCapabilityChanged();
     toolbarSurface = surface;
     toolbarSelection = false;
     pairedPanes = !!o.pairedPanes;
@@ -2802,6 +2847,10 @@ window.ink = {
     if (o.storage === 'file') toast('提示：没找到可复用的隐藏笔记，笔迹暂存在本机文件里');
   },
   pairedPanes: function (paired) { pairedPanes = !!paired; },
+  penTakeoverAvailable: function (value) {
+    canTakeover = !!value;
+    if (popover && popover.key === 'settings') refreshPop();
+  },
   toolbarContext: function (o) {
     var changed = toolbarSurface !== o.surface || toolbarSelection !== o.selected ||
       hist.canUndo !== o.canUndo || hist.canRedo !== o.canRedo;
@@ -2827,8 +2876,16 @@ window.ink = {
   tabletDiagnostics: setTabletDiagnostics,
   eyedropMode: setEyedropMode,
   prefs: function (value) {
-    var oldTool = prefs.tool;
-    merge(value);
+    var oldTool = prefs.tool, update = {};
+    var waiting = queue.concat(inflight ? inflight.msgs : []);
+    Object.keys(value).forEach(function (key) {
+      if (!(key in DEFAULT_PREFS) || key in prefsPending ||
+          waiting.some(function (m) { return m.t === 'prefs' && key in m.prefs; })) return;
+      if (JSON.stringify(value[key]) !== prefsSeen[key]) update[key] = value[key];
+    });
+    if (!Object.keys(update).length) return;
+    merge(update, false);
+    Object.keys(update).forEach(function (key) { prefsSeen[key] = JSON.stringify(prefs[key]); });
     if (oldTool !== prefs.tool) {
       mode = null;
       if (sel && prefs.tool !== 'lasso') clearSelection(true);
@@ -2879,6 +2936,9 @@ window.ink = {
     var png = renderCardImage(list);
     if (!png) { toast('没有选中笔迹'); return; }
     send({ t: 'createCard', png: png });
+  },
+  nativeHandwriting: function (drawing) {
+    if (window.mnTabletSendHandwriting) window.mnTabletSendHandwriting(drawing);
   },
   committed: function (o) {
     if (o.state) ink.state(o.state);

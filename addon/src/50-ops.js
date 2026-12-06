@@ -874,20 +874,67 @@ function inkPick(views, m) {
 }
 
 // Geometry of the selection in screen units, for the page to rasterise.
-function inkSelectionDrawing(views) {
-  var v = inkView(views);
+function inkSelectionDrawing(views, mapUnits) {
+  var v = mapUnits ? { z: 1, ox: 0, oy: 0 } : inkView(views);
   return inkSelected().map(function (s) {
-    var o = inkOrigin(s) || { x: 0, y: 0, s: 1 };
+    var o = inkOrigin(s);
+    if (!o && mapUnits) throw new Error('所选笔迹已不在当前脑图，请重新选择');
+    o = o || { x: 0, y: 0, s: 1 };
     var pts = [];
     inkTriples(s.pts).forEach(function (p) {
       var q = inkToScreen(v, p[0] * o.s + o.x, p[1] * o.s + o.y);
-      pts.push(Math.round(q[0] * 10) / 10, Math.round(q[1] * 10) / 10, p[2]);
+      pts.push(mapUnits ? q[0] : Math.round(q[0] * 10) / 10,
+        mapUnits ? q[1] : Math.round(q[1] * 10) / 10, p[2]);
     });
     return {
       tool: s.tool, b: inkBrushOf(s.tool, s.b), color: s.color, op: s.op == null ? 1 : s.op, size: s.w * o.s * v.z,
       ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, tilt: s.tilt, tiltStrength: s.tiltStrength,
       shape: !!s.shape, closed: !!s.closed, dash: !!s.dash, pts: pts
     };
+  });
+}
+
+// PencilKit stores one pressure and nib size per path point. Keep all strokes
+// relative to the same origin in mind-map units, independent of the viewport.
+function inkNativeHandwriting(views) {
+  if (views.active.kind !== 'map') throw new Error('请在脑图中选择笔迹');
+  var selected = inkSelected();
+  if (!selected.length) throw new Error('请重新选择要复制的脑图笔迹');
+  if (selected.some(function (s) { return s.dash || s.fill; })) {
+    throw new Error('原生手写不支持虚线或填充图形，请仅选择普通笔迹');
+  }
+  var n = selected.reduce(function (sum, s) { return sum + s.pts.length / 3 + (s.closed ? 1 : 0); }, 0);
+  if (selected.length > 256 || n > 32768) throw new Error('选区过大，请分批复制笔迹');
+  var list = inkSelectionDrawing(views, true), left = Infinity, top = Infinity;
+  list.forEach(function (s) {
+    for (var i = 0; i < s.pts.length; i += 3) {
+      left = Math.min(left, s.pts[i]);
+      top = Math.min(top, s.pts[i + 1]);
+    }
+  });
+  return list.map(function (s) {
+    var options = inkFreehandOptions(s.b, s.size, s.sim, true, s.ps, s.linearPressure);
+    var out = { ink: s.b === 'marker' ? 'marker' : (s.b === 'pencil' || s.b === 'crayon' ? 'pencil' : 'pen'),
+      color: s.color, opacity: inkBrushAlpha(s.b, s.op), pts: [] };
+    if (s.tilt) out.tilt = s.tilt.slice();
+    for (var i = 0; i < s.pts.length; i += 3) {
+      var p = s.pts[i + 2], factor = 0.5 + options.thinning * (p - 0.5);
+      var diameter = s.shape ? inkShapeWidth(s.b, s.size) :
+        2 * s.size * (options.easing && !s.tilt ? options.easing(factor) : factor);
+      var major = 1, minor = 1;
+      if (s.tilt && s.tiltStrength > 0) {
+        var j = i / 3 * 2, nib = inkNibEllipse(s.tilt[j], s.tilt[j + 1], s.tiltStrength);
+        var diff = Math.hypot(nib.xx - nib.yy, 2 * nib.xy);
+        major = Math.sqrt((nib.xx + nib.yy + diff) / 2);
+        minor = Math.sqrt((nib.xx + nib.yy - diff) / 2);
+      }
+      out.pts.push(s.pts[i] - left, s.pts[i + 1] - top, p, diameter * major, diameter * minor);
+    }
+    if (s.closed && out.pts.length > 5) {
+      out.pts.push.apply(out.pts, out.pts.slice(0, 5));
+      if (out.tilt) out.tilt.push(out.tilt[0], out.tilt[1]);
+    }
+    return out;
   });
 }
 

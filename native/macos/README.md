@@ -43,6 +43,14 @@ When WebKit reports a genuine pen pointer, MN Ink can use its pressure and stand
 
 The visible PDF and mind map each have a drawing view. They share the notebook's tools, and each stroke stays on the surface where it began. PDF strokes follow their page, and mind-map strokes can follow a card. Both use MN Ink's notebook storage. PDF strokes do not become embedded PDF annotations. To edit MarginNote's native handwriting, use **Settings → 暂时用 MN 自带笔**. To put MN Ink handwriting on an ordinary card as an image, lasso it and choose **转为卡片**.
 
+## Editable handwriting on the iPad
+
+For new stock handwriting, close MN Ink on the Mac, choose **手写** in MarginNote’s bottom toolbar and draw on the map. When the study set syncs, stock MarginNote on the iPad can edit these strokes. MarginNote controls the pressure response of its own pen.
+
+To transfer pressure-sensitive strokes drawn with MN Ink, use its lasso on the mind map and choose **复制为原生笔迹** (Copy as native handwriting). Click **完成**, choose MarginNote’s **手写** mode, then right-click a blank spot on the mind map and choose **粘贴**. The paste point places the selection. The native copy carries separate strokes with their positions relative to one another, brush widths, pressure and available tilt. The add-on keeps the original selection. In MarginNote 5.0.3, the keyboard shortcut ⌘V created a card containing the drawing.
+
+Native pen, pencil and marker brushes may render differently from their MN Ink equivalents. Filled and dashed shapes are excluded from native copy.
+
 ## Verification
 
 Run `npm test` for notebook storage, brush and drawing-page tests (the upstream browser tests use Google Chrome). On macOS, also run `npm run test:tablet` for native tablet-event handling, authenticated transport, and pressure and eraser strokes delivered through an offscreen WKWebView. The integration test uses synthetic input and a temporary port. For hardware verification, use the in-page readout described above.

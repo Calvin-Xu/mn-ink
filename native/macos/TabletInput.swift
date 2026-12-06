@@ -239,7 +239,7 @@ final class PenMonitor {
     private var focusedPID: pid_t?
     private var sessionActive = true
     private let workspace = NSWorkspace.shared
-    private let targets = ["QReader.MarginStudy.easy", "com.QReader.MarginStudyMac-setapp"]
+    static let targetIdentifiers = ["QReader.MarginStudy.easy", "com.QReader.MarginStudyMac-setapp"]
 
     init(onUpdate: @escaping (TabletUpdate) -> Void) {
         self.onUpdate = onUpdate
@@ -321,7 +321,7 @@ final class PenMonitor {
     private func refreshFocus() {
         let app = workspace.frontmostApplication
         let id = app?.bundleIdentifier ?? ""
-        let current = sessionActive && targets.contains(id) ? app?.processIdentifier : nil
+        let current = sessionActive && Self.targetIdentifiers.contains(id) ? app?.processIdentifier : nil
         if current != focusedPID {
             input.clear()
             route.reset()

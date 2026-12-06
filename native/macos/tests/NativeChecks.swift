@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import IOKit.hidsystem
+import PencilKit
 
 // Build with TabletInput.swift and BridgeServer.swift. Runs without a physical tablet or Input Monitoring.
 @main struct NativeChecks {
@@ -136,6 +137,26 @@ import IOKit.hidsystem
         check(TargetPenWindow.hit(at: center, event: cg) == 53, "Ignored explicit event window")
     }
 
+    static func checkNativeDrawing(_ data: Data) throws {
+        let d = try PKDrawing(data: data)
+        check(d.strokes.count == 2, "The lines must remain two independently editable PencilKit strokes")
+        if #available(macOS 14.0, *) {
+            check(d.requiredContentVersion == .version1, "Simple ink should work with the oldest PencilKit content format")
+        }
+        let line = d.strokes[0], dot = d.strokes[1]
+        check(line.ink.inkType == .pen && dot.ink.inkType == .marker && line.path.count == 2, "Incorrect tool or geometry")
+        guard let color = line.ink.color.usingColorSpace(.sRGB) else { fatalError("Expected sRGB color") }
+        check(color.redComponent > 0.99 && abs(color.greenComponent - 136.0/255) < 0.01, "Lost stroke color")
+        check(abs(line.path[0].force - 0.2) < 0.01 && abs(line.path[1].force - 0.88) < 0.01, "Lost pressure")
+        check(abs(line.path[1].size.width - 7) < 0.02 && abs(line.path[1].size.height - 3) < 0.02, "Lost nib width")
+        check(abs(line.path[1].altitude - Double.pi/4) < 0.01 &&
+              abs(sin(line.path[1].azimuth) + 1) < 0.001 && abs(cos(line.path[1].azimuth)) < 0.01, "Lost projected tilt")
+        check(dot.path.count == 1 && dot.path[0].location.x == 44 && dot.path[0].location.y == 9,
+              "Lost a dot or changed the selection's relative geometry")
+        check(abs(dot.path[0].opacity - 0.7) < 0.01 && abs(dot.path[0].altitude - Double.pi/2) < 0.01,
+              "Lost opacity or synthesized non-upright tilt")
+    }
+
     @MainActor static func testNetwork(port: UInt16, token: String, server: BridgeServer) async throws {
         let endpoint = URL(string: "ws://127.0.0.1:\(port)")!
         let session = URLSession(configuration: .ephemeral)
@@ -151,6 +172,10 @@ import IOKit.hidsystem
             else { fatalError("Expected JSON text frame") }
             return obj
         }
+        // Only a unique test pasteboard is touched, even when the network path succeeds.
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        server.writeNativeDrawing = { try NativeHandwriting.write($0, to: board) }
         server.setMonitoring(false, permissionGranted: false)
         let unauthorized = client()
         let paired = client()
@@ -158,6 +183,47 @@ import IOKit.hidsystem
         let ready = try await json(paired)
         check(ready["ready"] as? Bool == true && ready["monitoring"] as? Bool == false
               && ready["inputMonitoringGranted"] as? Bool == false, "Failed pairing or permission status")
+        check(ready["nativeHandwriting"] as? Bool == true, "Missing explicit copy capability")
+        let strokes = ##"[{"ink":"pen","color":"#FF8822","opacity":1,"pts":[0,0,0.2,2,1,16,2,0.88,7,3],"tilt":[0,0,0,-45]},{"ink":"marker","color":"#119977","opacity":0.7,"pts":[44,9,0.5,3,3]}]"##
+        func copy(_ strokeList: String) async throws -> [String: Any] {
+            let message = #"{"copyNativeHandwriting":{"id":"fixture-1","strokes":"# + strokeList + "}}"
+            try await paired.send(.string(message))
+            let response = try await json(paired)
+            guard let result = response["nativeHandwritingResult"] as? [String: Any],
+                  result["id"] as? String == "fixture-1" else { fatalError("Missing correlated copy reply") }
+            return result
+        }
+        let before = board.changeCount
+        let background = try await copy(strokes)
+        check(background["ok"] as? Bool == false && board.changeCount == before, "Clipboard changed in another app")
+        var focusChecks = 0
+        server.mayCopyNativeDrawing = { focusChecks += 1; return focusChecks == 1 }
+        let changedFocus = try await copy(strokes)
+        check(changedFocus["ok"] as? Bool == false && board.changeCount == before, "Lost focus during copy")
+        server.mayCopyNativeDrawing = { true }
+        for invalid in ["[]", strokes.replacingOccurrences(of: "#FF8822", with: "purple"),
+                        strokes.replacingOccurrences(of: "0.88,7", with: "1.88,7"),
+                        strokes.replacingOccurrences(of: "0,-45", with: "0,-91"),
+                        strokes.replacingOccurrences(of: "0.2,2,1", with: "0.2,-1,1"),
+                        strokes.replacingOccurrences(of: "0.2,2,1", with: "0.2,2")] {
+            let result = try await copy(invalid)
+            check(result["ok"] as? Bool == false && board.changeCount == before, "Invalid samples replaced the clipboard")
+        }
+        let sibling = client()
+        try await sibling.send(.string("{\"token\":\"\(token)\"}"))
+        _ = try await json(sibling)
+        let ok = try await copy(strokes)
+        let drawingType = NSPasteboard.PasteboardType(PKAppleDrawingTypeIdentifier as String)
+        check(ok["ok"] as? Bool == true && ok["strokes"] as? Int == 2 &&
+              board.pasteboardItems?.first?.types == [drawingType], "Failed native clipboard transfer")
+        guard let data = board.data(forType: drawingType) else { fatalError("Missing native drawing") }
+        try checkNativeDrawing(data)
+        server.publish(.reset)
+        let siblingNext = try await json(sibling)
+        check(siblingNext["reset"] as? Bool == true, "Private copy acknowledgment leaked to sibling")
+        _ = try await json(paired)
+        sibling.cancel(with: .normalClosure, reason: nil)
+        print("PASS: native PencilKit copy, pressure/tilt, dots, stroke geometry, oldest ink format, foreground guard and isolated replies")
         server.setMonitoring(false, permissionGranted: true)
         let unavailable = try await json(paired)
         check(unavailable["monitoring"] as? Bool == false && unavailable["inputMonitoringGranted"] as? Bool == true,

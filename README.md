@@ -11,7 +11,7 @@
 
 <p align="center"><b>简体中文</b> · <a href="README.en.md">English</a></p>
 
-**macOS 数位板支持。** 本分支为 XPPen 数位笔添加了压感和笔尾橡皮擦支持。请参阅[安装与测试指南（英文）](native/macos/README.md)，在本机生成配套的插件和菜单栏应用。
+**macOS 数位板支持。** 本分支为 XPPen 数位笔添加了压感和笔尾橡皮擦支持。在脑图中套索选中笔迹，点「复制为原生笔迹」，再点「完成」。在 MarginNote 的「手写」模式下，右键点脑图空白处并选「粘贴」。同步学习集后即可在 iPad 上用 MarginNote 自带的套索或橡皮擦编辑。详见[安装与测试指南（英文）](native/macos/README.md)。
 
 ---
 
