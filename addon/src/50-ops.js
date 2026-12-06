@@ -45,7 +45,7 @@ function inkRound(n) {
 
 function inkCopyStroke(s) {
   return {
-    id: s.id, tool: s.tool, b: s.b, color: s.color, w: s.w, k: s.k, ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, shape: s.shape,
+    id: s.id, seed: s.seed, tool: s.tool, b: s.b, color: s.color, w: s.w, k: s.k, ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, shape: s.shape,
     tilt: s.tilt ? s.tilt.slice() : undefined, tiltStrength: s.tiltStrength,
     closed: s.closed, dash: s.dash, fill: s.fill, op: s.op, l: s.l, a: s.a, pts: s.pts ? s.pts.slice() : []
   };
@@ -183,7 +183,8 @@ function inkCommitStroke(views, m, pdfPage) {
     Array.isArray(m.tilt) && m.tilt.length === pts.length / 3 * 2 &&
     m.tilt.every(function (v) { return Number.isFinite(v) && Math.abs(v) <= 90; });
   var s = inkMakeStroke({
-    id: inkNewId(), tool: tool, b: inkBrushOf(tool, m.b), color: String(m.color || '#1d1d1f'), w: m.size / v.z,
+    id: inkNewId(), seed: !m.shape && inkValidStrokeSeed(m.seed) ? m.seed : undefined,
+    tool: tool, b: inkBrushOf(tool, m.b), color: String(m.color || '#1d1d1f'), w: m.size / v.z,
     ps: m.ps == null ? null : m.ps, sim: !!m.sim, linearPressure: m.linearPressure === true, shape: !!m.shape, closed: !!m.closed, dash: !!m.dash,
     tilt: hasTilt ? m.tilt : undefined, tiltStrength: hasTilt ? m.tiltStrength : undefined,
     op: m.op == null || m.op >= 1 ? null : m.op, l: inkActiveLayer()
@@ -193,7 +194,7 @@ function inkCommitStroke(views, m, pdfPage) {
   if (s.op == null) delete s.op;
   if (s.l === 'default') delete s.l;
   if (!m.shape && !m.dash && typeof inkQueueNativeStroke === 'function' &&
-      inkQueueNativeStroke(views, s, m.rawTilt, pdfPage && pdfPage.writingTarget)) return s;
+      inkQueueNativeStroke(views, s, m, pdfPage)) return s;
   inkApply({ add: [s], remove: [] });
   inkCommit(m.shape ? '图形' : '书写');
   return s;
@@ -939,7 +940,7 @@ function inkTransferStroke(s, v, mapUnits, origin) {
       mapUnits ? q[1] : Math.round(q[1] * 10) / 10, p[2]);
   });
   return {
-    tool: s.tool, b: inkBrushOf(s.tool, s.b), color: s.color, op: s.op == null ? 1 : s.op, size: s.w * o.s * v.z,
+    tool: s.tool, b: inkBrushOf(s.tool, s.b), seed: s.seed, color: s.color, op: s.op == null ? 1 : s.op, size: s.w * o.s * v.z,
     ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, tilt: s.tilt, tiltStrength: s.tiltStrength,
     shape: !!s.shape, closed: !!s.closed, dash: !!s.dash, pts: pts
   };
@@ -967,30 +968,7 @@ function inkEncodeDrawing(list) {
       top = Math.min(top, s.pts[i + 1]);
     }
   });
-  var strokes = list.map(function (s) {
-    var options = inkFreehandOptions(s.b, s.size, s.sim, true, s.ps, s.linearPressure);
-    var out = { ink: s.b === 'marker' ? 'marker' : (s.b === 'pencil' || s.b === 'crayon' ? 'pencil' : 'pen'),
-      color: s.color, opacity: inkBrushAlpha(s.b, s.op), pts: [] };
-    if (s.tilt) out.tilt = s.tilt.slice();
-    for (var i = 0; i < s.pts.length; i += 3) {
-      var p = s.pts[i + 2], factor = 0.5 + options.thinning * (p - 0.5);
-      var diameter = s.shape ? inkShapeWidth(s.b, s.size) :
-        2 * s.size * (options.easing && !s.tilt ? options.easing(factor) : factor);
-      var major = 1, minor = 1;
-      if (s.tilt && s.tiltStrength > 0) {
-        var j = i / 3 * 2, nib = inkNibEllipse(s.tilt[j], s.tilt[j + 1], s.tiltStrength);
-        var diff = Math.hypot(nib.xx - nib.yy, 2 * nib.xy);
-        major = Math.sqrt((nib.xx + nib.yy + diff) / 2);
-        minor = Math.sqrt((nib.xx + nib.yy - diff) / 2);
-      }
-      out.pts.push(s.pts[i] - left, s.pts[i + 1] - top, p, diameter * major, diameter * minor);
-    }
-    if (s.closed && out.pts.length > 5) {
-      out.pts.push.apply(out.pts, out.pts.slice(0, 5));
-      if (out.tilt) out.tilt.push(out.tilt[0], out.tilt[1]);
-    }
-    return out;
-  });
+  var strokes = list.map(function (s) { return inkEncodeNativeStroke(s, left, top); });
   return { x: left, y: top, strokes: strokes };
 }
 

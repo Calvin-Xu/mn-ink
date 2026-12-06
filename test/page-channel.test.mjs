@@ -79,6 +79,53 @@ test('opening the paired Mac toolbar wakes an absent helper once and honors a cl
   assert.equal(requests.length, 1);
 });
 
+test('live PencilKit scale belongs to the contacted page and its active handwriting layer', () => {
+  const { host, events, doc, map, send } = fixture();
+  doc.nativeStrokeCapability = map.nativeStrokeCapability = true;
+  host.inkActiveLayer = () => 'default';
+  host.inkPDFContact = (_ctx, id) => ({id, key:'page:pdf-A:0'});
+  const pdfCanvas = {traitCollection:{userInterfaceStyle:2}}, mapCanvas = {traitCollection:{userInterfaceStyle:1}};
+  host.inkNativePreviewGeometry = (ctx, contact, x, y) => ctx.kind === 'map' ?
+    {scale:0.5,canvas:mapCanvas,origin:{x,y}} : contact.key === 'page:pdf-A:0' ? {scale:2,canvas:pdfCanvas} : null;
+  const original = {}, externalEdit = {};
+  host.inkGetNativeDrawing = () => original;
+  map.nativeRevision = {canvas:mapCanvas,token:'valid-revision',drawing:{containsObject:d => d === original}};
+  const req = {t:'nativePreviewContact', lid:12, x:30, y:50, marker:true};
+  send(doc, 1, req);
+  send(doc, 2, {t:'pdfStrokeContact', lid:12, x:30, y:50}, req);
+  send(map, 1, req);
+  host.inkGetNativeDrawing = () => externalEdit;
+  send(map, 2, req);
+  host.inkActiveLayer = () => 'custom';
+  send(map, 3, req);
+  const replies = events.filter(e => e.code.includes('ink.nativePreviewContact('))
+    .map(e => [e.to, JSON.parse(e.code.match(/nativePreviewContact\((.*)\)$/)[1])]);
+  assert.deepEqual(replies, [[doc.pageId,{lid:12,scale:0}], [doc.pageId,{lid:12,scale:2,appearance:'dark'}],
+    [map.pageId,{lid:12,scale:0.5,baseRevision:'valid-revision',origin:{x:30,y:50},appearance:'light'}],
+    [map.pageId,{lid:12,scale:0.5,appearance:'light'}], [map.pageId,{lid:12,scale:0}]]);
+});
+
+test('each pane holds its native frame through save and releases it once on navigation or completion', () => {
+  const {host, events, doc, map, send} = fixture(), rendered = [];
+  host.inkRenderStroke = s => rendered.push(s.id);
+  host.inkCommitStroke = (_views, m) => {
+    const ui = host.INK_UI, stroke = {id:ui.surface + m.lid};
+    ui.nativeStrokes = {[stroke.id]:{stroke, previewLid:m.lid, previewUI:ui}};
+    return stroke;
+  };
+  const stroke = {t:'stroke', lid:7, nativePreview:true};
+  send(map, 1, stroke);
+  send(doc, 1, stroke);
+  const acks = () => events.filter(e => e.code.includes('ink.committed(')).map(e => e.to);
+  assert.deepEqual(acks(), []);
+  send(doc, 2, {t:'nativePreviewRelease', lid:7});
+  host.inkFinishNativePreview(map.nativeStrokes.map7, true);
+  host.inkFinishNativePreview(map.nativeStrokes.map7, true);
+  host.inkFinishNativePreview(doc.nativeStrokes.doc7, true);
+  assert.deepEqual(acks(), [doc.pageId,map.pageId]);
+  assert.deepEqual(rendered, ['doc7']);
+});
+
 test('alternating strokes keep the toolbar fixed and persist once to their originating PDF and map', () => {
   const { host, events, writes, doc, map, send } = fixture();
   assert.equal(doc.paired && map.paired, true);

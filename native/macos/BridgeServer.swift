@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import PencilKit
 
 final class BridgeServer {
     private final class Peer {
@@ -7,6 +8,7 @@ final class BridgeServer {
         let connection: NWConnection
         var authenticated = false
         var pendingWrites = 0
+        var pendingPreview = false
         init(_ connection: NWConnection) { self.connection = connection }
     }
     private let listener: NWListener
@@ -14,6 +16,9 @@ final class BridgeServer {
     private var peers: [ObjectIdentifier: Peer] = [:]
     private let encoder = JSONEncoder()
     private let drawingQueue = DispatchQueue(label: "io.github.calvin-xu.mnink.native-drawing", qos: .userInitiated)
+    private let previewQueue = DispatchQueue(label: "io.github.calvin-xu.mnink.pen-preview", qos: .userInitiated)
+    private var warmedPreview = false
+    private var admittedPreviews = 0
     private let transfers = NativeMapTransfer()
     private var expiryTimer: DispatchSourceTimer?
     private var copyingDrawing = false
@@ -121,6 +126,13 @@ final class BridgeServer {
             ready["ready"] = true
             ready["nativeHandwriting"] = self.writeNativeDrawing != nil
             ready["mapTransfer"] = true
+            if #available(macOS 13.0, *) {
+                ready["penPreview"] = true
+                if !self.warmedPreview {
+                    self.warmedPreview = true
+                    self.previewQueue.async { autoreleasepool { NativePenPreview.warmUp() } }
+                }
+            }
             if #available(macOS 27.0, *) { ready["nativeErase"] = true }
             let readyData = try! self.encoder.encode(ready) // A dictionary of Booleans always encodes.
             self.send(readyData, to: peer)
@@ -134,17 +146,61 @@ final class BridgeServer {
         // Input decoding, file IO and PencilKit serialization run off the event-tap queue.
         drawingQueue.async {
             let envelope = try? JSONDecoder().decode(NativeHandwriting.Envelope.self, from: data)
+            let params = envelope?.penPreview?.parameters
+            let markerBase = params?.stroke.ink == "marker" && params?.origin != nil ?
+                self.transfers.markerPreviewBase(revision: params?.baseRevision, peer: peer.id) : nil
             DispatchQueue.main.async {
                 guard self.peers[ObjectIdentifier(peer)] === peer, peer.authenticated else { return }
-                switch (envelope?.copyNativeHandwriting, envelope?.mapTransfer) {
-                case (let request?, nil) where data.count <= NativeHandwriting.messageLimit && NativeHandwriting.validID(request.id):
+                switch (envelope?.copyNativeHandwriting, envelope?.mapTransfer, envelope?.penPreview) {
+                case (let request?, nil, nil) where data.count <= NativeHandwriting.messageLimit && NativeHandwriting.validID(request.id):
                     self.copyNativeDrawing(request, for: peer)
                     self.read(from: peer)
-                case (nil, let request?) where NativeHandwriting.validID(request.id):
+                case (nil, let request?, nil) where NativeHandwriting.validID(request.id):
                     self.mapTransfer(request, for: peer)
+                case (nil, nil, let request?) where NativeHandwriting.validID(request.id):
+                    self.penPreview(request, size: data.count, base: markerBase, for: peer)
+                    self.read(from: peer)
                 default:
                     self.remove(peer)
                 }
+            }
+        }
+    }
+
+    private func penPreview(_ request: NativePenPreview.Request, size: Int, base: PKDrawing?, for peer: Peer) {
+        let reply = NativePenPreview.Reply(id: request.id, seq: request.seq)
+        func reject(_ reason: String) {
+            var failure = reply
+            failure.error = reason
+            if let data = try? encoder.encode(["penPreview": failure]) { send(data, to: peer) }
+        }
+        guard #available(macOS 13.0, *), size <= NativePenPreview.messageLimit else {
+            reject("Preview unavailable")
+            return
+        }
+        // Different document panes have separate paired sockets. Permit one
+        // frame per pane and serialize the actual PencilKit renderer.
+        guard !peer.pendingPreview, admittedPreviews < 4 else {
+            reject("busy")
+            return
+        }
+        peer.pendingPreview = true
+        admittedPreviews += 1
+        previewQueue.async {
+            // The optional confirmed drawing is immutable on the render queue.
+            let data = autoreleasepool { () -> Data? in
+                var result = reply
+                do { result = try NativePenPreview.render(request, markerBase: base) }
+                catch { result.error = error.localizedDescription }
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .withoutEscapingSlashes
+                return try? encoder.encode(["penPreview": result])
+            }
+            DispatchQueue.main.async {
+                self.admittedPreviews -= 1
+                guard self.peers[ObjectIdentifier(peer)] === peer, peer.authenticated else { return }
+                guard let data else { self.remove(peer); return }
+                self.send(data, to: peer) { peer.pendingPreview = false }
             }
         }
     }

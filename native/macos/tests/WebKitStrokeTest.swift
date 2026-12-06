@@ -1,5 +1,5 @@
-// Run from the repository root. No global input events, notebooks or installed helpers are used.
-// swiftc -O native/macos/{TabletInput,BridgeServer}.swift native/macos/tests/WebKitStrokeTest.swift -o /tmp/mn-ink-webkit-test && /tmp/mn-ink-webkit-test
+// Run sh scripts/test-tablet.sh from the repository root.
+// No global input events, notebooks or installed helpers are used.
 import AppKit
 import IOKit.hidsystem
 import WebKit
@@ -35,6 +35,7 @@ private final class TestHost: NSObject, WKNavigationDelegate {
     var viewport = CGRect(x: 32, y: 74, width: 800, height: 600)
     let nativeControl = CGRect(x: 87, y: 140, width: 68, height: 68) // in viewport coordinates
     var deniedNativeHits = 0
+    var nativePreviewScale = 0.0
 
     init(surface: String = "doc") { self.surface = surface }
 
@@ -72,6 +73,8 @@ private final class TestHost: NSObject, WKNavigationDelegate {
                     if !allowed { deniedNativeHits += 1 }
                     let json = try JSONSerialization.data(withJSONObject: ["id": id, "ok": allowed])
                     commands.append("ink.nativeHit(" + String(decoding: json, as: UTF8.self) + ")")
+                } else if item["t"] as? String == "nativePreviewContact", let id = item["lid"] as? Int {
+                    commands.append("ink.nativePreviewContact({lid:\(id),scale:\(nativePreviewScale),appearance:'light'})")
                 } else if item["t"] as? String == "stroke", let id = item["lid"] as? Int {
                     commands.append("ink.committed({lid:\(id),ok:true})")
                 }
@@ -142,6 +145,9 @@ private enum WebKitStrokeTest {
         configuration.userContentController.addUserScript(WKUserScript(source: """
             // The test window stays offscreen; exercise the visible document behavior.
             Object.defineProperty(document, 'hidden', {get: () => false});
+            // WebKit suspends its display link in these offscreen panels.
+            window.requestAnimationFrame = f => setTimeout(() => f(performance.now()), 16);
+            window.cancelAnimationFrame = clearTimeout;
             window.domPointerTypes = [];
             addEventListener('pointerdown', e => { if (e.isTrusted) domPointerTypes.push(e.pointerType); }, true);
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -353,6 +359,59 @@ private enum WebKitStrokeTest {
         guard try evaluate("bar.hidden", in: web) as? Bool == true,
               try evaluate("bar.hidden", in: mapWeb) as? Bool == false else {
             throw Failure("Writing changed the shared toolbar's pane")
+        }
+        if #available(macOS 13.0, *) {
+            host.nativePreviewScale = 1.75
+            // Observe real production frames. Delay only one completed reply
+            // so a late PNG is guaranteed to arrive after commit/cancellation.
+            _ = try evaluate("""
+                window.previewFixture = {hold:false, delayed:null, painted:0};
+                const requestFrame = window.mnTabletRequestPenPreview, drawImage = g.drawImage;
+                window.mnTabletRequestPenPreview = (req, reply) => requestFrame(req, (png, error) => {
+                    if (png && previewFixture.hold) {
+                        previewFixture.delayed = () => reply(png, error);
+                    } else reply(png, error);
+                    if (png) previewFixture.seed = req.stroke.seed;
+                });
+                g.drawImage = function(image, ...args) {
+                    const result = drawImage.call(this, image, ...args);
+                    if (image instanceof HTMLImageElement && image.naturalWidth > 0 &&
+                        image.src.startsWith('data:image/png;base64,iVBOR') && active?.preview?.frame?.image === image)
+                        previewFixture.painted++;
+                    return result;
+                };
+                true
+                """, in: web)
+            func pageIs(_ js: String) -> Bool { (try? evaluate(js, in: web)) as? Bool == true }
+            for cancelled in [false, true] {
+                let before = ink().count
+                _ = try evaluate("Object.assign(previewFixture,{hold:false,delayed:null,painted:0}); true", in: web)
+                try send(.leftMouseDown, x: 200, y: 300, pressure: 0.2, deliverDOM: false)
+                try send(.leftMouseDragged, x: 230, y: 320, pressure: 0.6, deliverDOM: false)
+                try wait(until: { pageIs("previewFixture.painted > 0 && !previewBusy") }, for: "PencilKit PNG painted under the held tip")
+                guard let seed = try evaluate("previewFixture.seed", in: web) as? NSNumber,
+                      let lid = try evaluate("active.lid", in: web) as? Int else { throw Failure("Missing native frame seed or ID") }
+                _ = try evaluate("previewFixture.hold = true", in: web)
+                try send(.leftMouseDragged, x: 255, y: 305, pressure: 0.9, deliverDOM: false)
+                try wait(until: { pageIs("!!previewFixture.delayed") }, for: "late native frame")
+                if cancelled { server.publish(.reset) }
+                try send(.leftMouseUp, x: 255, y: 305, pressure: 0, deliverDOM: false)
+                try wait(until: { pageIs("!active && !pending.has(\(lid))") && (cancelled || ink().count > before) },
+                         for: "preview retirement after pen-up or cancellation")
+                if cancelled {
+                    guard ink().count == before else { throw Failure("Cancelled preview became a saved stroke") }
+                } else {
+                    guard ink().count == before + 1, ink().last?["lid"] as? Int == lid,
+                          ink().last?["nativePreview"] as? Bool == true, ink().last?["seed"] as? NSNumber == seed
+                    else { throw Failure("Pen-up did not commit the painted native seed exactly once") }
+                }
+                _ = try evaluate("previewFixture.delayed(); true", in: web)
+                try wait(until: { pageIs("!previewBusy && !drawQueued && !active && !pending.has(\(lid))") }, for: "late frame discarded")
+                guard pageIs("!g.getImageData(0,0,cv.width,cv.height).data.some((v,i) => i % 4 === 3 && v)") else {
+                    throw Failure("Late PencilKit frame left pixels on the live overlay")
+                }
+            }
+            print("PASS: paired WebKit painted a real PencilKit PNG during contact, committed its seed and discarded late frames after commit and cancellation")
         }
         print("PASS: both paired drawing pages preserve the first contact, stroke ownership and fixed toolbar")
         print("PASS: paired WKWebView with DOM + native input, native-only pen and eraser, and protected toolbar and host controls")

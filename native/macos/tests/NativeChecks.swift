@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import IOKit.hidsystem
 import PencilKit
 
@@ -157,6 +158,90 @@ import PencilKit
               "Lost opacity or synthesized non-upright tilt")
     }
 
+    @available(macOS 13.0, *)
+    static func checkPreview() throws {
+        func pixels(_ image: CGImage, over base: CGImage? = nil) -> [UInt8] {
+            let width = image.width, height = image.height
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            bytes.withUnsafeMutableBytes { buffer in
+                let ctx = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                    bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                let rect = CGRect(x: 0, y: 0, width: width, height: height)
+                if let base { ctx.draw(base, in: rect) }
+                ctx.draw(image, in: rect)
+            }
+            return bytes
+        }
+        let crop = NativePenPreview.Rect(x: -8, y: 84, width: 70, height: 42), scale = 2.0
+        for kind in ["pen", "pencil", "marker"] {
+            let stroke = NativeHandwriting.Stroke(ink: kind, color: "#000000", opacity: 0.75,
+                pts: [0, 94, 0.25, 3, 3, 12, 96, 0.75, 8, 8, 26, 98, 0.5, 5, 5, 40, 96, 0.25, 3, 3],
+                tilt: [0, 0, 20, -8, 12, -14, 0, 0], seed: 0)
+            let addition = try NativeHandwriting.positionedStroke([stroke], at: .init(x: 320, y: -130))
+            let (_, saved) = try NativeHandwriting.append(addition, to: PKDrawing())
+            let reopened = try PKDrawing(data: saved)
+            check(reopened.strokes[0].randomSeed == 0, "Native save changed the preview's zero texture seed")
+            for mode in ["light", "dark"] {
+                let params = NativePenPreview.Parameters(stroke: stroke, rect: crop, scale: scale, seed: nil, appearance: mode)
+                let request = NativePenPreview.Request(id: "test", seq: 7, parameters: params)
+                let png = try NativePenPreview.render(request).image!
+                let source = CGImageSourceCreateWithData(png as CFData, nil)!
+                let raster = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+                check(raster.width == 140 && raster.height == 84, "Preview scale mismatch")
+                let actual = pixels(raster)
+                let appearance = NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)!
+                var expected = [UInt8]()
+                appearance.performAsCurrentDrawingAppearance {
+                    let rect = CGRect(x: crop.x + 320, y: crop.y - 130, width: crop.width, height: crop.height)
+                    expected = pixels(reopened.image(from: rect, scale: scale).cgImage(forProposedRect: nil, context: nil, hints: nil)!)
+                }
+                let painted = stride(from: 3, to: actual.count, by: 4).filter { actual[$0] > 8 }
+                check(!painted.isEmpty && actual[3] == 0 && actual.last == 0, "Preview must contain ink over transparent paper")
+                let colored = painted.contains { actual[$0 - 3] > 8 }
+                check(colored == (mode == "dark"), "PencilKit preview used the wrong document appearance")
+                let diff = zip(actual, expected).map { abs(Int($0) - Int($1)) }
+                // PencilKit rounds some coordinates on native serialization.
+                // Compare coverage and texture of the same persisted native stroke.
+                let totalInk = painted.reduce(0) { $0 + Int(actual[$1]) }
+                check(diff.reduce(0, +) <= max(30, totalInk / 10),
+                      "Preview diverged from reopened native \(kind) in \(mode): delta \(diff.reduce(0,+)) for \(totalInk) alpha")
+            }
+        }
+        print("PASS: native pen, pencil and marker preview match reopened translated strokes in light and dark appearance")
+        let basePen = NativeHandwriting.Stroke(ink: "pen", color: "#b01070", opacity: 1,
+            pts: [0,10,0.5,6,6, 10,10,0.5,6,6, 20,10,0.5,6,6], tilt: nil, seed: 2)
+        let marker = NativeHandwriting.Stroke(ink: "marker", color: "#ffbc12", opacity: 0.45,
+            pts: [10,0,0.5,6,6, 10,10,0.5,6,6, 10,20,0.5,6,6], tilt: nil, seed: 8)
+        let origin = NativeHandwriting.Origin(x: 42.5, y: 80)
+        let base = try NativeHandwriting.positionedStroke([basePen], at: origin)
+        let addition = try NativeHandwriting.positionedStroke([marker], at: origin)
+        let params = NativePenPreview.Parameters(stroke: marker, rect: .init(x: -3, y: -3, width: 26, height: 26),
+            scale: 2, seed: nil, appearance: "light", baseRevision: "test", origin: origin)
+        let request = NativePenPreview.Request(id: "marker", seq: 1, parameters: params)
+        let composite = try NativePenPreview.render(request, markerBase: base)
+        let alone = try NativePenPreview.render(request)
+        check(composite.composited == true && alone.composited == nil, "Missing marker preview compositing signal")
+        func decode(_ frame: NativePenPreview.Reply) -> CGImage {
+            CGImageSourceCreateImageAtIndex(CGImageSourceCreateWithData(frame.image! as CFData, nil)!, 0, nil)!
+        }
+        NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance {
+            let r = CGRect(x: origin.x-3, y: origin.y-3, width: 26, height: 26)
+            func crop(_ drawing: PKDrawing) -> CGImage {
+                drawing.image(from: r, scale: 2).cgImage(forProposedRect: nil, context: nil, hints: nil)!
+            }
+            let backdrop = crop(base), truth = pixels(crop(base.appending(addition)))
+            let corrected = pixels(decode(composite), over: backdrop), ordinary = pixels(decode(alone), over: backdrop)
+            let maxDiff = zip(truth, corrected).map { abs(Int($0)-Int($1)) }.max()!
+            check(maxDiff <= 3 && zip(truth,ordinary).contains { abs(Int($0)-Int($1)) > 18 },
+                  "Overlapping translucent marker did not reproduce native ink (delta \(maxDiff))")
+        }
+        let dense = PKDrawing(strokes: Array(repeating: base.strokes[0], count: 17))
+        let densePreview = try NativePenPreview.render(request, markerBase: dense)
+        check(densePreview.composited == nil && densePreview.image != nil, "Crowded marker crop should use standalone ink")
+        print("PASS: marker preview reproduces native overlap and falls back within its rendering budget")
+    }
+
     static func archiveForBody(_ body: Data) throws -> Data {
         let template = try NSKeyedArchiver.archivedData(withRootObject: PKDrawing() as PKDrawingReference, requiringSecureCoding: true)
         var plist = try PropertyListSerialization.propertyList(from: template, format: nil) as! [String: Any]
@@ -306,6 +391,43 @@ import PencilKit
               && ready["inputMonitoringGranted"] as? Bool == false, "Failed pairing or permission status")
         check(ready["nativeHandwriting"] as? Bool == true, "Missing explicit copy capability")
         check(ready["mapTransfer"] as? Bool == true, "Missing native stroke encoder capability")
+        if #available(macOS 13.0, *) {
+            check(ready["penPreview"] as? Bool == true, "Missing native preview capability")
+            let previewStroke: [String: Any] = ["ink": "pencil", "color": "#112233", "opacity": 1,
+                                                 "pts": [13, 14, 0.5, 4, 4, 27, 18, 0.8, 7, 7], "seed": 19]
+            for (seq, width) in [40, 4097, 40, 40].enumerated() {
+                var command: [String: Any] = ["id": "frame", "seq": seq, "stroke": previewStroke,
+                    "rect": ["x": 0, "y": 0, "width": width, "height": 40], "scale": 1]
+                if seq == 2 { command["seed"] = -1 }
+                let bytes = try JSONSerialization.data(withJSONObject: ["penPreview": command])
+                try await paired.send(.string(String(decoding: bytes, as: UTF8.self)))
+                let frame = try await json(paired)["penPreview"] as? [String: Any]
+                check(frame?["id"] as? String == "frame" && frame?["seq"] as? Int == seq, "Missing correlated preview")
+                if width > 4096 || seq == 2 {
+                    check(frame?["error"] is String && frame?["image"] == nil, "Oversize or malformed preview accepted")
+                } else {
+                    let png = (frame?["image"] as? String).flatMap { Data(base64Encoded: $0) }
+                    check(png?.starts(with: [0x89, 0x50, 0x4E, 0x47]) == true, "Expected inline native preview PNG")
+                }
+            }
+            // The previous pane can still be rendering its final frame when
+            // the first contact lands in the other pane.
+            let otherPane = client()
+            try await otherPane.send(.string("{\"token\":\"\(token)\"}"))
+            _ = try await json(otherPane)
+            let command: [String: Any] = ["id": "panes", "seq": 4, "stroke": previewStroke,
+                "rect": ["x": 0, "y": 0, "width": 800, "height": 600], "scale": 1]
+            let bytes = try JSONSerialization.data(withJSONObject: ["penPreview": command])
+            let frame = URLSessionWebSocketTask.Message.string(String(decoding: bytes, as: UTF8.self))
+            async let first: Void = paired.send(frame)
+            async let second: Void = otherPane.send(frame)
+            _ = try await (first, second)
+            for pane in [paired, otherPane] {
+                let result = try await json(pane)["penPreview"] as? [String: Any]
+                check(result?["image"] is String, "A concurrent pane lost its first preview")
+            }
+            otherPane.cancel(with: .normalClosure, reason: nil)
+        }
         if #available(macOS 27.0, *) { check(ready["nativeErase"] as? Bool == true, "Missing rear eraser capability") }
         let strokes = ##"[{"ink":"pen","color":"#FF8822","opacity":1,"pts":[0,0,0.2,2,1,16,2,0.88,7,3],"tilt":[0,0,0,-45]},{"ink":"marker","color":"#119977","opacity":0.7,"pts":[44,9,0.5,3,3]}]"##
         func copy(_ strokeList: String) async throws -> [String: Any] {
@@ -402,12 +524,26 @@ import PencilKit
             pts: [0,0,0.15,8,4, 10,10,0.95,91.1,41.0860993, 20,12,0.5,9,5], tilt: [0,4,36,40,23,11])
         let authored = try NativeHandwriting.positionedStroke([pressurePen], at: .init(x: 625000, y: 626000))
         let canonical = authored.dataRepresentation(), originalNib = try PKDrawing(data: canonical).strokes[0].path[1]
-        let (preserved, _) = try await transfer("uncached-full-precision", canonical, raw: true)
+        let (preserved, authoredRevision) = try await transfer("uncached-full-precision", canonical, raw: true)
         let mergedNib = preserved.strokes[0].path[1]
         check(abs(originalNib.size.width - 91.1) < 0.001 && mergedNib.size == originalNib.size &&
               mergedNib.force == originalNib.force && mergedNib.altitude == originalNib.altitude &&
               mergedNib.azimuth == originalNib.azimuth, "Uncached transfer rounded an existing native nib")
         print("PASS: uncached raw native upload preserves a 91.1-point nib, pressure and tilt exactly")
+        if #available(macOS 13.0, *) {
+            for (peer, revision, expected) in [(paired, authoredRevision, true), (sibling, authoredRevision, false),
+                                                (paired, "stale", false)] {
+                let command: [String: Any] = ["id":"highlight", "seq":1, "baseRevision":revision,
+                    "origin":["x":625000, "y":626000], "rect":["x":-4, "y":-4, "width":32, "height":32], "scale":2,
+                    "stroke":["ink":"marker", "color":"#ddbb00", "opacity":0.4, "seed":5,
+                              "pts":[2,8,0.4,5,5, 12,8,0.4,5,5]] as [String:Any]]
+                let bytes = try JSONSerialization.data(withJSONObject: ["penPreview":command])
+                try await peer.send(.string(String(decoding: bytes, as: UTF8.self)))
+                let frame = try await json(peer)["penPreview"] as? [String:Any]
+                check(frame?["image"] is String && (frame?["composited"] as? Bool == true) == expected,
+                      "Only the confirmed revision owned by this drawing pane can blend its marker")
+            }
+        }
         func invalidBase(_ id: String, _ bytes: Data, _ encoding: String?) async throws {
             try await send(start(id), to: paired)
             _ = try await reply(paired, id)
@@ -614,6 +750,7 @@ import PencilKit
     static func main() throws {
         checkInput()
         checkContactPositions()
+        if #available(macOS 13.0, *) { try checkPreview() }
         if #available(macOS 14.0, *) { try checkMixedNativeEdits() }
         let token = UUID().uuidString
         let largeMap = try largeMapArchive()

@@ -275,6 +275,57 @@ test('native ink keeps physical pen position, width, pressure and tilt through s
   }
 });
 
+test('native preview and confirmed handwriting use identical brush, texture seed and geometry at arbitrary zoom', () => {
+  for (const pdf of [false, true]) {
+    const f = fixture(1.7, 0.73), target = pdf ? addPDF(f) : null;
+    const stroke = {b:'pencil', color:'#bb44ff', op:0.7, size:4.3, sim:false, ps:0.9, linearPressure:true,
+      pts:[142.3,194.5,0.71, 112.4,205.7,0.22, 151.2,184.1,0.43],
+      tilt:[41,5, 16,-14, 40,-11], rawTilt:[41.02,4.99, 16.04,-14.01, 40.03,-10.98],
+      tiltStrength:0.85, seed:pdf ? 0xffffffff : 0, nativePreview:true, lid:7};
+    const ui = target ? target.ui : f.ui;
+    const contact = pdf && f.w.inkPDFContact(target.doc, 7, 142.3, 194.5);
+    const geom = f.w.inkNativePreviewGeometry(pdf ? target.doc : f.map, contact, stroke.pts[0], stroke.pts[1]);
+    const units = geom.scale;
+    assert.ok(Math.abs(units - (pdf ? 1 : 1 / 1.7)) < 1e-12);
+    const expected = f.w.inkEncodeNativeStroke(stroke, stroke.pts[0], stroke.pts[1]);
+    f.w.inkScaleNativePoints(expected.pts, units);
+    const settled = [];
+    f.w.inkFinishNativePreview = (job, ok) => {
+      assert.equal(job.previewUI, ui);
+      settled.push([job.previewLid,ok]);
+    };
+    const saved = target ? target.draw(stroke) : f.stroke(stroke);
+    assert.equal(f.backup()[saved.id].stroke.seed, stroke.seed);
+    const request = f.calls[0], result = request.strokes[0];
+    assert.ok(Math.abs(geom.origin.x - request.origin.x) < 1e-10);
+    assert.ok(Math.abs(geom.origin.y - request.origin.y) < 1e-10);
+    assert.deepEqual({...result, pts:[]}, {...plain(expected), pts:[]});
+    result.pts.forEach((val, i) => assert.ok(Math.abs(val - expected.pts[i]) < 1e-11));
+    assert.equal(f.visible.has(saved.id), false, 'no approximate layer obscures the WebKit preview');
+    assert.deepEqual(settled, []);
+    f.reply(request, {}, ui);
+    assert.deepEqual(settled, [[7,true]]);
+    assert.equal(f.writes.at(-1).marks.at(-1).seed, stroke.seed);
+    f.reply(request, {}, ui);
+    assert.equal(settled.length, 1);
+  }
+});
+
+test('closing an unsaved seeded stroke shows the local drawing before retiring its native preview', () => {
+  const f = fixture(), settled = [];
+  f.w.inkFinishNativePreview = (job, ok) => {
+    assert.ok(f.visible.has(job.stroke.id));
+    settled.push([job.previewLid, ok]);
+  };
+  const stroke = f.stroke({nativePreview:true, seed:0, lid:0});
+  assert.equal(f.visible.has(stroke.id), false);
+  f.w.inkDrainNativeStrokes(f.ui);
+  f.w.inkDrainNativeStrokes(f.ui);
+  assert.deepEqual(settled, [[0,false]]);
+  assert.equal(f.backup()[stroke.id].stroke.seed, 0);
+  assert.equal(f.backup()[stroke.id].mapDrawing.strokes[0].seed, 0);
+});
+
 function addPDF(f) {
   const host = {}, md5 = 'tutorial-pdf', bounds = {x:0, y:0, width:1000, height:1200};
   const canvas = {

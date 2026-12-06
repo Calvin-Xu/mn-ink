@@ -11,7 +11,7 @@
 
 <p align="center"><b>简体中文</b> · <a href="README.en.md">English</a></p>
 
-**在 Mac 上用数位板书写。** 配套桥接程序让 MN Ink 能读取数位笔的压感、倾斜角度和笔尾橡皮擦信号。在 MN Ink 的默认图层上，用画笔、铅笔或荧光笔写在 PDF 页面或脑图背景上，笔迹会保存到 MarginNote 当前选中的手写层。同步学习集后，可以在 iPad 上用 Apple Pencil 和 MarginNote 自带的工具继续编辑。[笔刷与原生笔迹（英文）](native/macos/README.md#brushes-and-native-ink)
+**在 Mac 上用数位板书写。** 配套桥接程序让 MN Ink 能读取数位笔的压感、倾斜角度和笔尾橡皮擦信号。在 macOS 13 及以上版本，选择 MN Ink 的默认图层，再用画笔、铅笔或荧光笔在 PDF 页面或脑图背景上书写，即可看到 PencilKit 实时渲染的原生笔迹。抬笔后，笔迹会保存到 MarginNote 当前选中的手写层。同步学习集后，可以在 iPad 上用 Apple Pencil 和 MarginNote 自带的工具继续编辑。[笔刷与原生笔迹（英文）](native/macos/README.md#brushes-and-native-ink)
 
 ---
 

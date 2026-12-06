@@ -862,10 +862,7 @@ function inkBindNativeDocStroke(job, doc) {
   var drawing = job.pageDrawing, scale = transform.scale;
   var strokes = drawing.strokes.map(function (stroke) {
     var out = Object.assign({}, stroke), pts = out.pts = stroke.pts.slice();
-    for (var i = 0; i < pts.length; i += 5) {
-      pts[i] *= scale; pts[i + 1] *= scale;
-      pts[i + 3] *= scale; pts[i + 4] *= scale;
-    }
+    inkScaleNativePoints(pts, scale);
     return out;
   });
   job.origin = { x: transform.x + drawing.x * scale, y: transform.y + drawing.y * scale };
@@ -963,7 +960,7 @@ function inkAttachSurface(ctx, place) {
     if (pane && pane.host === ctx.host && pane.topicId === INK_STORE.topicId && pane.nativeStrokes) {
       Object.keys(pane.nativeStrokes).forEach(function (id) {
         var job = pane.nativeStrokes[id];
-        if (!job.eraser && !surf.layers[id]) inkRenderStroke(job.stroke);
+        if (!job.eraser && job.previewLid == null && !surf.layers[id]) inkRenderStroke(job.stroke);
       });
     }
   });
@@ -982,7 +979,7 @@ function inkRerenderGroup(surf, key) {
     var pane = INK_PANES[surf.kind];
     if (pane && pane.nativeStrokes) Object.keys(pane.nativeStrokes).forEach(function (id) {
       var job = pane.nativeStrokes[id];
-      if (!job.eraser && !INK_STORE.byId[id]) redraw(job.stroke);
+      if (!job.eraser && job.previewLid == null && !INK_STORE.byId[id]) redraw(job.stroke);
     });
   });
 }

@@ -11,7 +11,7 @@
 
 <p align="center"><a href="README.md">简体中文</a> · <b>English</b></p>
 
-**Drawing tablets on macOS.** The paired bridge brings tablet pressure, tilt and supported pen erasers to MN Ink. On MN Ink’s default layer, write with a pen, pencil or marker on a PDF page or the mind-map background. MarginNote saves the strokes in its selected handwriting layer. After syncing the study, you can edit them with Apple Pencil in MarginNote on iPad. [Brushes and native ink](native/macos/README.md#brushes-and-native-ink)
+**Drawing tablets on macOS.** The paired bridge brings tablet pressure, tilt and supported pen erasers to MN Ink. On MN Ink’s default layer, write with a pen, pencil or marker on a PDF page or the mind-map background. On macOS 13 or later, the bridge uses PencilKit to preview native freehand strokes as you draw. MarginNote saves them in its selected handwriting layer. After syncing the study, you can edit them with Apple Pencil in MarginNote on iPad. [Brushes and native ink](native/macos/README.md#brushes-and-native-ink)
 
 ---
 

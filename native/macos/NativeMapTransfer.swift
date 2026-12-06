@@ -55,9 +55,17 @@ final class NativeMapTransfer {
     private var jobs: [UUID: Job] = [:]
     // The last confirmed drawing can skip the next full upload. A request from
     // another pane or a stale revision always starts from that pane's own map.
-    private typealias Snapshot = (owner: UUID, revision: String, drawing: PKDrawing, stamp: Date)
+    private typealias Snapshot = (owner: UUID, revision: String, drawing: PKDrawing, bytes: Int, stamp: Date)
     private var candidate: Snapshot?
     private var cache: Snapshot?
+
+    // The host supplies a revision only after comparing its current canvas
+    // with the last confirmed write. Never initiate an upload just to preview.
+    func markerPreviewBase(revision: String?, peer: UUID, now: Date = Date()) -> PKDrawing? {
+        guard let revision, let entry = cache, entry.owner == peer, entry.revision == revision,
+              now.timeIntervalSince(entry.stamp) < 120, entry.bytes <= 2 * 1024 * 1024 else { return nil }
+        return entry.drawing
+    }
 
     func disconnect(_ peer: UUID) {
         jobs.removeValue(forKey: peer)
@@ -119,7 +127,7 @@ final class NativeMapTransfer {
         case "finish":
             guard job.offset == job.size, let revision = job.revision else { throw Failure.invalid }
             if let entry = candidate, entry.owner == peer, entry.revision == revision {
-                cache = (peer, revision, entry.drawing, Date())
+                cache = (peer, revision, entry.drawing, entry.bytes, Date())
                 candidate = nil
             }
             jobs.removeValue(forKey: peer)
@@ -175,7 +183,7 @@ final class NativeMapTransfer {
         try job.file.seek(toOffset: 0)
         let revision = UUID().uuidString
         job.revision = revision
-        candidate = (peer, revision, next, Date())
+        candidate = (peer, revision, next, body.count, Date())
         job.offset = 0
         job.index = 0
         job.size = body.count

@@ -12,7 +12,9 @@ function view(name, frame, children = []) {
 
 function documentFixture() {
   const world = vm.createContext({});
-  vm.runInContext(fs.readFileSync(new URL('../addon/src/40-render.js', import.meta.url), 'utf8'), world);
+  for (const file of ['web/shared.js', 'src/40-render.js']) {
+    vm.runInContext(fs.readFileSync(new URL('../addon/' + file, import.meta.url), 'utf8'), world);
+  }
   const rect = (x, y, width, height) => ({ x, y, width, height });
   const pane = rect(0, 0, 600, 700);
   const host = view('MbUIBookView', pane);
@@ -107,6 +109,20 @@ function pagedFixture() {
   const discover = () => world.inkFindDoc(study);
   return {world, study, host, rect, left, right, discover};
 }
+
+test('native preview scale follows the pen-down PDF page through independent facing-page zooms', () => {
+  const {world, left, right, discover} = pagedFixture();
+  vm.runInContext(fs.readFileSync(new URL('../addon/src/55-native-map.js', import.meta.url), 'utf8'), world);
+  for (const page of [left, right]) {
+    const doc = discover(), key = 'page:fixture:' + page.slot.index, row = world.inkDocPlaces(doc)[key];
+    const view = world.inkSurfView(doc);
+    const contact = {key, width:row.w * view.z, origin:[row.x * view.z - view.ox,row.y * view.z - view.oy],
+      writingTarget:world.inkPagedWritingTarget(doc, row)};
+    assert.ok(Math.abs(world.inkNativePreviewGeometry(doc, contact, 20, 20).scale - 1 / page.canvas.zoomScale) < 1e-10);
+    contact.writingTarget = null;
+    assert.equal(world.inkNativePreviewGeometry(doc, contact, 20, 20), null);
+  }
+});
 
 test('paged reader discovery binds each spread half to its own centered PencilKit space through pan, zoom and reuse', () => {
   const {world, study, host, rect, left, right, discover} = pagedFixture();

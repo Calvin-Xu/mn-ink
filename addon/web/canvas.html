@@ -416,6 +416,7 @@ function sendView(dx, dy, s, cx, cy, origin) {
     // The paper under the pointer zooms independently. Keep document-space
     // overlays at their real scale and let that page enforce its zoom limits.
     flushHeldTap();
+    releasePenPreviews();
     send({t:'view', dx:dx, dy:dy, s:s, cx:cx, cy:cy, hx:origin ? origin.x : cx, hy:origin ? origin.y : cy});
     return;
   }
@@ -424,6 +425,7 @@ function sendView(dx, dy, s, cx, cy, origin) {
   if (nz === z && !dx && !dy) return;
   // A dot waiting for the double-tap timer still uses the old coordinates.
   flushHeldTap();
+  releasePenPreviews();
   var ox = view.ox, oy = view.oy;
   if (nz !== z) {
     var px = (cx + ox) / z, py = (cy + oy) / z;
@@ -439,6 +441,8 @@ function sendView(dx, dy, s, cx, cy, origin) {
 
 function applyServerView() {
   if (!serverView || viewPending()) return;
+  if (serverView.z !== view.z || serverView.ox !== view.ox || serverView.oy !== view.oy ||
+      !!serverView.paged !== !!view.paged) releasePenPreviews();
   view.ox = serverView.ox;
   view.oy = serverView.oy;
   view.z = serverView.z;
@@ -461,6 +465,8 @@ var cv = document.getElementById('live'), g = cv.getContext('2d');
 var W = 0, H = 0, DPR = 1;
 
 function resize() {
+  if (W !== window.innerWidth || H !== window.innerHeight || DPR !== (window.devicePixelRatio || 1))
+    releasePenPreviews();
   DPR = window.devicePixelRatio || 1;
   W = window.innerWidth; H = window.innerHeight;
   // In Catalyst, 100vh can include a window inset excluded from innerHeight.
@@ -538,6 +544,104 @@ var rulerDrag = null;       // { mode: 'move'|'rotate', ... }
 var handDrag = null;        // [x, y]
 var mode = null;            // 'eyedrop' | 'bind' (next tap is consumed)
 
+var previewSerial = 0, previewBusy = false, previewRetry = 0;
+
+function canPreviewPen(s) {
+  return !!s && !s.shape && !s.isShapeTool && !s.ruler && !s.slot.vanish &&
+    layersInfo.active === 'default' && !!window.mnTabletCanPreviewPen && window.mnTabletCanPreviewPen();
+}
+
+function releasePenPreview(s) {
+  if (!s || !s.preview) return;
+  var owned = s.preview.owned;
+  s.preview = null;
+  if (owned) {
+    if (heldTap && heldTap.s === s) flushHeldTap();
+    send({t:'nativePreviewRelease', lid:s.lid});
+    pending.delete(s.lid);
+  }
+}
+
+function releasePenPreviews() {
+  releasePenPreview(active);
+  if (pending) pending.forEach(releasePenPreview);
+}
+window.mnInkPenPreviewLost = function () { releasePenPreviews(); schedule(); };
+
+// Crop in CSS coordinates, then render that crop in the handwriting canvas's
+// own units. Bound the pixel allocation even for a stroke spanning a 5K screen.
+function penPreviewRequest(s) {
+  var msg = strokeMsg(s), pts = msg.pts, units = s.preview.scale;
+  var left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (var i = 0; i < pts.length; i += 3) {
+    left = Math.min(left, pts[i]); right = Math.max(right, pts[i]);
+    top = Math.min(top, pts[i + 1]); bottom = Math.max(bottom, pts[i + 1]);
+  }
+  // PencilKit's pencil grain also depends on coordinates. Anchor the path
+  // at pen-down even when its bounding box grows to the left or upwards.
+  var anchorX = pts[0], anchorY = pts[1];
+  var stroke = inkEncodeNativeStroke(msg, anchorX, anchorY), diameter = 0;
+  for (var j = 3; j < stroke.pts.length; j += 5)
+    diameter = Math.max(diameter, stroke.pts[j], stroke.pts[j + 1]);
+  var pad = Math.ceil(diameter * 2 + 5), clip = s.pageClip || [0,0,W,H];
+  var x = Math.max(0, clip[0], Math.floor(left - pad));
+  var y = Math.max(0, clip[1], Math.floor(top - pad));
+  var w = Math.min(W, clip[0] + clip[2], Math.ceil(right + pad)) - x;
+  var h = Math.min(H, clip[1] + clip[3], Math.ceil(bottom + pad)) - y;
+  if (w <= 0 || h <= 0) return null;
+  // Keep ceil(width * scale) and ceil(height * scale) within the helper's caps.
+  var density = Math.min(DPR, 64 * units, 4095 / w, 4095 / h, 1023 / Math.sqrt(w * h));
+  var pw = Math.ceil(w * density), ph = Math.ceil(h * density);
+  if (pw * ph > 1048576) density *= 0.98;
+  inkScaleNativePoints(stroke.pts, units);
+  var rect = {x:(x - anchorX) * units, y:(y - anchorY) * units, width:w * units, height:h * units};
+  var wire = {id:String(s.lid), seq:++previewSerial, stroke:stroke, rect:rect,
+    scale:density / units, appearance:s.preview.appearance};
+  if (stroke.ink === 'marker' && s.preview.origin) {
+    wire.baseRevision = s.preview.baseRevision;
+    wire.origin = s.preview.origin;
+  }
+  return {box:[x,y,w,h], wire:wire};
+}
+
+function requestPenFrame(s) {
+  var p = s.preview;
+  if (!p || !p.scale || p.sent === p.revision || previewBusy || previewRetry || leavingPage) return;
+  if (!canPreviewPen(s) || s.pts.length > 4096) { releasePenPreview(s); return; }
+  var frame = penPreviewRequest(s);
+  if (!frame) { releasePenPreview(s); return; }
+  var revision = p.revision, count = s.pts.length, requestedAt = performance.now();
+  var last = s.pts[count - 1], tip = [last[0], last[1]];
+  previewBusy = true;
+  p.sent = revision;
+  function wanted() {
+    return s.preview === p && !s.shape && (s === active || pending.get(s.lid) === s) &&
+      !leavingPage && !document.hidden;
+  }
+  function finish(image) {
+    previewBusy = false;
+    if (wanted()) {
+      if (image) p.frame = {image:image, box:frame.box, revision:revision, count:count, at:requestedAt, tip:tip};
+      else releasePenPreview(s);
+    }
+    schedule();
+  }
+  function retry() {
+    previewBusy = false;
+    p.sent = -1;
+    previewRetry = setTimeout(function () { previewRetry = 0; schedule(); }, 30);
+  }
+  var accepted = window.mnTabletRequestPenPreview(frame.wire, function (data, error) {
+    if (error === 'busy' && wanted()) { retry(); return; }
+    if (!data || !wanted()) { finish(null); return; }
+    var image = new Image();
+    image.onload = function () { finish(image); };
+    image.onerror = function () { finish(null); };
+    image.src = 'data:image/png;base64,' + data;
+  });
+  if (!accepted) retry();
+}
+
 function schedule() {
   if (drawQueued) return;
   drawQueued = true;
@@ -570,16 +674,59 @@ function strokePoly(c, pts, closed, width, color, alpha, dash) {
   c.restore();
 }
 
-// Same look as the native layers: alpha × opacity, watercolor blur, crayon grain.
+// Keep the native prefix stable. If the tip outruns the bridge, paint only
+// its unrendered extension. Mask the extension wherever the prefix has ink,
+// so a translucent marker doesn't acquire a dark cap at the join.
+var penTailCanvas;
+function paintPenTail(c, s, frame) {
+  var start = frame.count - 1;
+  var pts = s.pts.slice(start);
+  var x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
+  pts.forEach(function (pt) {
+    x = Math.min(x, pt[0]); y = Math.min(y, pt[1]);
+    right = Math.max(right, pt[0]); bottom = Math.max(bottom, pt[1]);
+  });
+  var pad = Math.ceil(5 * s.size + 5);
+  x = Math.max(0, Math.floor(x) - pad); y = Math.max(0, Math.floor(y) - pad);
+  var w = Math.min(W, Math.ceil(right) + pad) - x, h = Math.min(H, Math.ceil(bottom) + pad) - y;
+  if (w <= 0 || h <= 0) return;
+  var d = Math.min(DPR, 2048 / w, 2048 / h, 1023 / Math.sqrt(w * h));
+  var pw = Math.ceil(w * d), ph = Math.ceil(h * d);
+  if (!penTailCanvas) penTailCanvas = document.createElement('canvas');
+  if (penTailCanvas.width !== pw) penTailCanvas.width = pw;
+  if (penTailCanvas.height !== ph) penTailCanvas.height = ph;
+  var t = penTailCanvas.getContext('2d');
+  t.setTransform(pw / w, 0, 0, ph / h, -x * pw / w, -y * ph / h);
+  t.clearRect(x, y, w, h);
+  paintStroke(t, Object.assign({}, s, {preview:null, pts:pts, tilt:s.tilt && s.tilt.slice(start * 2), done:true}));
+  t.globalCompositeOperation = 'destination-out';
+  // Reapplying fractional coverage makes the mask approach opaque without a
+  // synchronous pixel readback on the input thread.
+  var passes = Math.min(12, Math.ceil(3 / Math.max(0.05, inkBrushAlpha(s.brush, s.op))));
+  for (var i = 0; i < passes; i++) t.drawImage(frame.image, frame.box[0], frame.box[1], frame.box[2], frame.box[3]);
+  t.globalCompositeOperation = 'source-over';
+  c.drawImage(penTailCanvas, x, y, w, h);
+}
+
 function paintStroke(c, s, extraAlpha) {
-  var info = inkBrushInfo(s.brush);
-  var alpha = inkBrushAlpha(s.brush, s.op) * (extraAlpha == null ? 1 : extraAlpha);
   c.save();
   if (s.pageClip) {
     c.beginPath();
     c.rect(s.pageClip[0], s.pageClip[1], s.pageClip[2], s.pageClip[3]);
     c.clip();
   }
+  var p = s.preview, frame = p && p.frame;
+  var tip = s.pts[s.pts.length - 1];
+  if (frame && !s.shape && extraAlpha == null) {
+    c.drawImage(frame.image, frame.box[0], frame.box[1], frame.box[2], frame.box[3]);
+    if (s.pts.length > frame.count && (s.done || performance.now() - frame.at > 24 ||
+        Math.hypot(tip[0] - frame.tip[0], tip[1] - frame.tip[1]) > Math.max(5, s.size / 2)))
+      paintPenTail(c, s, frame);
+    c.restore();
+    return;
+  }
+  var info = inkBrushInfo(s.brush);
+  var alpha = inkBrushAlpha(s.brush, s.op) * (extraAlpha == null ? 1 : extraAlpha);
   if (info.soft) {
     c.shadowColor = s.color;
     c.shadowBlur = Math.max(1, s.size * info.soft * 2);
@@ -731,6 +878,8 @@ function onRuler(x, y, side, half) {
 }
 
 function draw() {
+  if (active && active.preview) requestPenFrame(active);
+  pending.forEach(function (s) { if (s.preview && s.preview.owned) requestPenFrame(s); });
   g.clearRect(0, 0, W, H);
   pending.forEach(function (s) { paintStroke(g, s); });
   var now = performance.now();
@@ -1486,7 +1635,12 @@ function startTool(e, edge, input) {
       pts: [], shape: null, base: null, p0: null, still: [x, y], t0: performance.now(),
       ruler: edge ? { side: edge.side } : null
     };
+    if (slot && !slot.vanish) active.seed = inkNewStrokeSeed();
     if (surface === 'doc') send({t:'pdfStrokeContact', lid:active.lid, x:x, y:y});
+    if (canPreviewPen(active)) {
+      active.preview = {scale:0, revision:0, sent:-1, frame:null, owned:false};
+      send({t:'nativePreviewContact', lid:active.lid, x:round(x), y:round(y), marker:active.brush === 'marker'});
+    }
     pushPoint(x, y, inkPressure(input.pressure), input);
     armHold();
   } else if (tool === 'eraser') {
@@ -1506,6 +1660,7 @@ function startTool(e, edge, input) {
 }
 
 function pushPoint(x, y, p, input, holdLast) {
+  if (active.preview) active.preview.revision++;
   if (active.ruler) {
     var q = onRuler(x, y, active.ruler.side, active.size / 2);
     x = q[0]; y = q[1];
@@ -1685,21 +1840,21 @@ function nearlyStraight(pts) {
 }
 
 function strokeMsg(s) {
-  var flat = [];
+  var flat = [], rawTilt = s.rawTilt;
   if (s.shape) {
     s.shape.pts.forEach(function (p) { flat.push(round(p[0]), round(p[1]), 0.5); });
   } else {
-    if (s.pts.length === 1 && !s.tilt) {
-      s.pts.push([s.pts[0][0] + 0.5, s.pts[0][1] + 0.5, s.pts[0][2]]);
-      if (s.rawTilt) s.rawTilt.push(s.rawTilt[0], s.rawTilt[1]);
-    }
     s.pts.forEach(function (p) { flat.push(round(p[0]), round(p[1]), Math.round(p[2] * 10000) / 10000); });
+    if (s.pts.length === 1 && !s.tilt) {
+      flat.push(round(s.pts[0][0] + 0.5), round(s.pts[0][1] + 0.5), flat[2]);
+      if (rawTilt) rawTilt = rawTilt.concat(rawTilt);
+    }
   }
   return {
     t: 'stroke', lid: s.lid, tool: s.tool, b: s.brush, color: s.color, size: s.size, op: s.op,
     ps: s.shape ? null : s.ps, sim: s.sim, linearPressure: !s.shape && s.linearPressure,
     tilt: s.shape ? undefined : s.tilt, tiltStrength: !s.shape && s.tilt ? s.tiltStrength : undefined,
-    rawTilt: s.shape ? undefined : s.rawTilt,
+    rawTilt: s.shape ? undefined : rawTilt, seed: s.shape ? undefined : s.seed,
     shape: !!s.shape, closed: !!(s.shape && s.shape.closed), dash: !!(s.shape && s.dash), pts: flat
   };
 }
@@ -1737,6 +1892,10 @@ function commitStroke(s, e) {
   }
   pending.set(s.lid, s);
   var msg = strokeMsg(s);
+  if (s.preview && canPreviewPen(s) && s.pts.length <= 4096) {
+    s.preview.owned = true;
+    msg.nativePreview = true;
+  } else s.preview = null;
   // Scribble to erase: the add-on checks for pen strokes under it.
   if (prefs.scribbleErase && s.tool === 'pen' && !s.shape && !s.isShapeTool && !s.ruler && inkIsScribble(s.pts)) {
     flushHeldTap();
@@ -2987,6 +3146,7 @@ window.MNInk = window.ink = {
   },
   layers: function (l) {
     if (!l) return;
+    if (l.active !== layersInfo.active) releasePenPreviews();
     layersInfo = l;
     renderBar();
     if (popover && popover.key === 'layers') refreshPop();
@@ -3025,7 +3185,28 @@ window.MNInk = window.ink = {
   },
   pdfStrokeClip: function (o) {
     var stroke = active && active.lid === o.lid ? active : pending.get(o.lid);
-    if (stroke) { stroke.pageClip = o.rect; schedule(); }
+    if (stroke) {
+      stroke.pageClip = o.rect;
+      if (stroke.preview) stroke.preview.revision++;
+      schedule();
+    }
+  },
+  nativePreviewContact: function (o) {
+    var s = active && active.lid === o.lid ? active : pending.get(o.lid);
+    if (!s || !s.preview) return;
+    if (!(o.scale > 0) || !Number.isFinite(o.scale)) { releasePenPreview(s); schedule(); return; }
+    s.preview.scale = o.scale;
+    s.preview.appearance = o.appearance === 'dark' || o.appearance === 'light' ? o.appearance :
+      (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    if (s.brush === 'marker' && typeof o.baseRevision === 'string' && o.baseRevision.length &&
+        o.origin && Number.isFinite(o.origin.x) && Number.isFinite(o.origin.y)) {
+      s.preview.baseRevision = o.baseRevision;
+      s.preview.origin = {x:o.origin.x, y:o.origin.y};
+    } else {
+      s.preview.baseRevision = null;
+      s.preview.origin = null;
+    }
+    schedule();
   },
   committed: function (o) {
     if (o.state) ink.state(o.state);
@@ -3035,6 +3216,12 @@ window.MNInk = window.ink = {
       pending.delete(o.lid);
       if (sc) { vanishing.push({ s: sc, t: performance.now(), hold: 0, fade: 280 }); kickAnim(); }
       toast('已擦除 ' + o.erased + ' 笔');
+      schedule();
+      return;
+    }
+    var saved = pending.get(o.lid);
+    if (saved && saved.preview && saved.preview.owned) {
+      pending.delete(o.lid);
       schedule();
       return;
     }

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.21 — 2026-12-06 · macOS tablet fork
+
+- See PencilKit render native freehand ink as you write on a PDF or the mind-map background with the paired bridge on macOS 13 or later. The live and saved strokes share the same brush, pressure, tilt and pencil texture seed.
+- Keep the preview visible through the native save. Preview frames are temporary and create no handwriting or undo entries.
+
 ## v0.5.20 — 2026-12-06 · macOS tablet fork
 
 - Write on either page of a facing-page PDF or in horizontal single-page reading mode. Each stroke saves to the page and native handwriting layer under the pen.

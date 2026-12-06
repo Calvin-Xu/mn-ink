@@ -62,6 +62,7 @@ function inkGroupKeyOf(s) {
 function inkCleanStroke(s) {
   var o = { id: s.id, tool: s.tool, color: s.color, w: s.w, k: s.k, pts: s.pts };
   if (s.b) o.b = s.b;
+  if (s.seed != null) o.seed = s.seed;
   if (s.ps != null) o.ps = s.ps;
   if (s.linearPressure) o.linearPressure = true;
   if (s.tilt) { o.tilt = s.tilt; o.tiltStrength = s.tiltStrength; }

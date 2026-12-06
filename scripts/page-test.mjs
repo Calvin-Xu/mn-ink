@@ -665,7 +665,68 @@ const harness = `<script>
     var toggle = buildSettingsPop().querySelector('[aria-label="接管 MN 自带的书写按钮"]');
     tapEl(toggle);
   });
+  // Exercise an actual image decode and canvas composite independently of the
+  // Swift image tests. Hold the second reply across lift and start a new pen.
+  var previewCalls = [], testPNG, previewStroke, previewTool, previewSlot, priorStraight, priorRadical, priorLayer;
   later(20, function () {
+    previewTool = prefs.tool; prefs.tool = 'pen1'; previewSlot = activeSlot();
+    priorStraight = previewSlot.straight; previewSlot.straight = 'off';
+    priorRadical = prefs.autoRadical; prefs.autoRadical = false;
+    priorLayer = layersInfo.active; layersInfo.active = 'default';
+    var image = document.createElement('canvas'); image.width = image.height = 2;
+    var ctx = image.getContext('2d'); ctx.fillStyle = '#31cebf'; ctx.fillRect(0,0,2,2);
+    testPNG = image.toDataURL('image/png').split(',')[1];
+    window.mnTabletCanPreviewPen = function () { return true; };
+    window.mnTabletRequestPenPreview = function (wire, reply) { previewCalls.push({wire:wire,reply:reply}); return true; };
+    ev('pointerdown', 300, 495);
+    previewStroke = active;
+    ink.nativePreviewContact({lid:active.lid, scale:0.5, appearance:'dark', baseRevision:'old', origin:{x:12,y:34}});
+    draw();
+    out.nativeDotPure = active.pts.length === 1 && previewCalls[0].wire.stroke.pts.length === 10;
+    ev('pointermove', 267, 480); ev('pointermove', 243, 480); draw();
+    out.previewCoalesces = previewCalls.length === 1;
+    previewCalls[0].reply(testPNG);
+  });
+  later(45, function () {
+    draw();
+    var frame = previewCalls[0].wire, update = previewCalls[1].wire;
+    function pixel(x,y) { return Array.from(g.getImageData(Math.floor(x*DPR),Math.floor(y*DPR),1,1).data); }
+    out.stablePrefix = pixel(300,495).join(',') === '49,206,191,255';
+    var tail = g.getImageData(Math.floor(243*DPR),Math.floor(471*DPR),Math.ceil(22*DPR),Math.ceil(19*DPR)).data;
+    out.liveTail = tail.some(function (v,i) { return i % 4 === 3 && v > 0; });
+    out.previewGeometry = update.appearance === 'dark' && !update.baseRevision && !update.origin && frame.stroke.seed === active.seed &&
+      frame.stroke.seed === update.stroke.seed && update.stroke.pts[0] === 0 && update.stroke.pts[1] === 0 &&
+      update.stroke.pts[5] === -16.5 && update.stroke.pts[6] === -7.5 &&
+      update.rect.x < frame.rect.x && update.rect.width * update.scale <= 4096;
+    ev('pointerup', 243, 480);
+    out.previewAtLift = pending.get(previewStroke.lid) === previewStroke && previewStroke.preview.owned;
+    ink.committed({lid:previewStroke.lid, ok:true});
+    ev('pointerdown', 400, 510);
+    previewCalls[1].reply(testPNG);
+    out.stalePreview = !pending.has(previewStroke.lid) && !active.preview.frame;
+    ev('pointercancel', 400, 510);
+    prefs.tool = prefs.slots.find(function (slot) { return slot.kind === 'marker'; }).id;
+    ev('pointerdown', 300.14, 510.24);
+    var msg = strokeMsg(active);
+    out.markerAnchor = {lid:active.lid, x:msg.pts[0], y:msg.pts[1]};
+    ink.nativePreviewContact({lid:active.lid, scale:2, baseRevision:'test-page', origin:{x:-20.5,y:14}});
+    var marker = penPreviewRequest(active).wire;
+    ink.nativePreviewContact({lid:active.lid, scale:2, baseRevision:'other', origin:{x:3}});
+    var isolated = penPreviewRequest(active).wire;
+    out.markerContext = marker.stroke.ink === 'marker' && marker.baseRevision === 'test-page' &&
+      marker.origin.x === -20.5 && marker.origin.y === 14 && !isolated.baseRevision && !isolated.origin;
+    ev('pointercancel', 300.14, 510.24);
+    layersInfo.active = 'other';
+    ev('pointerdown', 400, 510); out.layerFallback = !active.preview; ev('pointercancel', 400, 510);
+    layersInfo.active = priorLayer;
+    delete window.mnTabletCanPreviewPen; delete window.mnTabletRequestPenPreview;
+    prefs.tool = previewTool; previewSlot.straight = priorStraight; prefs.autoRadical = priorRadical;
+  });
+  later(20, function () {
+    out.markerContact = __sent.some(function (m) {
+      return m.t === 'nativePreviewContact' && m.marker && m.lid === out.markerAnchor.lid &&
+        m.x === out.markerAnchor.x && m.y === out.markerAnchor.y;
+    });
     out.takeoverSent = __sent.slice(out.prefSwitchStart).some(function (m) {
       return m.t === 'prefs' && m.prefs.takeover === false;
     });
@@ -812,6 +873,8 @@ if (shot) {
     assert.equal(result.takeoverSent, true);
     assert.equal(result.takeoverUnavailableHidden, true);
     assert.equal(result.nativeCopyScope, true);
+    for (const key of ['nativeDotPure','previewCoalesces','stablePrefix','liveTail','previewGeometry',
+      'previewAtLift','stalePreview','layerFallback','markerContact','markerContext']) assert.equal(result[key], true, key);
     assert.deepEqual(result.heldSwitch, ['stroke', 'prefs', 'mapTransfer', 'drained']);
     assert.equal(result.pulledBody && result.releasedBody, true);
     assert.deepEqual(result.drainedPrefKeys, ['gridSnap']);

@@ -20,6 +20,40 @@
   window.mnTabletCanEraseNative = function () { return eraseAvailable && window.mnTabletCanTransferMap(); };
   window.mnTabletIsTransferringMap = function () { return !!mapJob; };
 
+  var previewAvailable = false, previewJob = null;
+  window.mnTabletCanPreviewPen = function () {
+    return previewAvailable && window.mnTabletCanTransferMap();
+  };
+  function finishPreview(image, error) {
+    if (!previewJob) return;
+    var job = previewJob;
+    previewJob = null;
+    clearTimeout(job.timer);
+    job.reply(image, error);
+  }
+  // Preview traffic is disposable. Leave room for pen packets and durable
+  // transfers, and let the page coalesce new positions while a frame renders.
+  window.mnTabletRequestPenPreview = function (request, reply) {
+    if (!window.mnTabletCanPreviewPen() || previewJob || socket.bufferedAmount > 65536) return false;
+    previewJob = { id:request.id, seq:request.seq, reply:reply, timer:setTimeout(finishPreview, 450) };
+    try { socket.send(JSON.stringify({penPreview:request})); }
+    catch (_) { finishPreview(); }
+    return true;
+  };
+  function receivePreview(frame) {
+    if (!previewJob || frame.id !== previewJob.id || frame.seq !== previewJob.seq) return;
+    finishPreview(typeof frame.image === 'string' && frame.image.length <= 6 * 1024 * 1024 ? frame.image : null,
+      frame.error);
+  }
+  function setPreviewCapability(enabled) {
+    if (enabled === previewAvailable) return;
+    previewAvailable = enabled;
+    if (!enabled) {
+      finishPreview();
+      if (window.mnInkPenPreviewLost) window.mnInkPenPreviewLost();
+    }
+  }
+
   function finishMapJob() {
     if (mapJob) clearTimeout(mapJob.timer);
     mapJob = null;
@@ -576,11 +610,13 @@
       }
       if (data.ready === true) {
         state = 'connected'; retryDelay = 500;
+        setPreviewCapability(data.penPreview === true && data.mapTransfer === true);
         setCopyCapability(data.nativeHandwriting === true);
         setMapCapability(data.mapTransfer === true, data.nativeErase);
         return;
       }
       if (state !== 'connected') return;
+      if (data.penPreview) { receivePreview(data.penPreview); return; }
       if (data.mapTransfer) { receiveMapReply(data.mapTransfer); return; }
       if (data.nativeHandwritingResult) {
         if (copyRequest && copyRequest.sent) finishCopy(data.nativeHandwritingResult);
@@ -620,6 +656,7 @@
       if (socket !== peer) return;
       socket = null;
       state = 'offline';
+      setPreviewCapability(false);
       setCopyCapability(false);
       setMapCapability(false);
       reset(true);
@@ -636,6 +673,7 @@
     var peer = socket;
     socket = null;
     state = 'offline';
+    setPreviewCapability(false);
     setCopyCapability(false);
     setMapCapability(false);
     if (peer) peer.close();

@@ -9,7 +9,7 @@ function inkRememberNativeBridge() {
     defaults.setObjectForKey('1', INK_NATIVE_BRIDGE_KNOWN);
 }
 
-function inkQueueNativeStroke(views, s, rawTilt, writingTarget) {
+function inkQueueNativeStroke(views, s, m, pdfPage) {
   var ui = INK_UI;
   var ctx = ui && views[ui.surface];
   if (!ui || !ui.macHost || !ctx ||
@@ -33,11 +33,24 @@ function inkQueueNativeStroke(views, s, rawTilt, writingTarget) {
     }
   }
   try {
-    var identity = { z: 1, ox: 0, oy: 0 };
-    drawing = inkEncodeDrawing([inkTransferStroke(s, identity, true, pdf ? { x: 0, y: 0, s: 1 } : null)]);
-    if (Array.isArray(rawTilt) && rawTilt.length === drawing.strokes[0].pts.length / 5 * 2 &&
-        rawTilt.every(function (v) { return Number.isFinite(v) && Math.abs(v) <= 90; })) {
-      drawing.strokes[0].tilt = rawTilt;
+    var rawTilt = Array.isArray(m.rawTilt) && m.rawTilt.length === m.pts.length / 3 * 2 &&
+      m.rawTilt.every(function (v) { return Number.isFinite(v) && Math.abs(v) <= 90; }) ? m.rawTilt : null;
+    if (inkValidStrokeSeed(s.seed)) {
+      // Build in the same input units as the live preview. Converting the
+      // compact, twice-rounded add-on coordinates back would shift textures.
+      var capture = Object.assign({}, m, {b:s.b, color:s.color, tilt:s.tilt, tiltStrength:s.tiltStrength, rawTilt:rawTilt});
+      // PencilKit's texture is anchored to local path coordinates. Keep the
+      // first sample at zero even when later points go above or left of it.
+      drawing = {x:m.pts[0], y:m.pts[1], strokes:[inkEncodeNativeStroke(capture, m.pts[0], m.pts[1])]};
+      var view = inkView(views), origin = inkToCanvas(view, drawing.x, drawing.y);
+      var paper = pdf ? pdfPage.places[s.a] : {x:0, y:0, s:1};
+      drawing.x = (origin[0] - paper.x) / paper.s;
+      drawing.y = (origin[1] - paper.y) / paper.s;
+      inkScaleNativePoints(drawing.strokes[0].pts, 1 / (view.z * paper.s));
+    } else {
+      var identity = { z: 1, ox: 0, oy: 0 };
+      drawing = inkEncodeDrawing([inkTransferStroke(s, identity, true, pdf ? { x: 0, y: 0, s: 1 } : null)]);
+      if (rawTilt) drawing.strokes[0].tilt = rawTilt;
     }
     // Capture absolute map coordinates and the raw pen angles before the map
     // can scroll or a card used as the stroke's anchor can move.
@@ -48,12 +61,16 @@ function inkQueueNativeStroke(views, s, rawTilt, writingTarget) {
   }
   if (pdf) job.pageDrawing = drawing;
   else job.mapDrawing = drawing;
+  if (m.nativePreview === true && inkValidStrokeSeed(s.seed) && Number.isInteger(m.lid)) {
+    job.previewLid = m.lid;
+    job.previewUI = ui;
+  }
   inkEnqueueNativeJob(ui, job);
-  inkRenderStroke(s);
+  if (job.previewLid == null) inkRenderStroke(s);
   try {
     // The first pen-up can precede the native view. Keep absolute map-space
     // geometry now, before activating a scenario can change zoom or anchors.
-    if (pdf) job.docTarget = inkCaptureDocTarget(ctx, s, writingTarget);
+    if (pdf) job.docTarget = inkCaptureDocTarget(ctx, s, pdfPage && pdfPage.writingTarget);
     else job.mapTarget = inkCaptureMapTarget(views);
     if (offlineCanvas || inkEnsureNativeSurface(ui, views, true, s.a)) inkBindNativeJob(job, ctx);
   } catch (e) {
@@ -122,22 +139,46 @@ function inkNativeJobMatches(ui, job, live) {
     inkMapHandwriting(ctx) === job.canvas && inkSameMapTarget(job, live);
 }
 
-function inkBindNativeStroke(job, map) {
-  var drawing = job.mapDrawing, scroll = inkMapHandwriting(map), scale = Number(scroll.zoomScale);
-  var rect = map.canvas.convertRectToView({ x: drawing.x, y: drawing.y, width: 100, height: 100 }, scroll);
+function inkMapHandwritingTransform(map, x, y) {
+  var scroll = inkMapHandwriting(map), scale = scroll && Number(scroll.zoomScale);
+  if (!(scale > 0)) throw new Error('Invalid handwriting zoom.');
+  var rect = map.canvas.convertRectToView({ x: x, y: y, width: 100, height: 100 }, scroll);
   var factor = rect.width / (100 * scale);
   if (!(factor > 0) || Math.abs(factor - rect.height / (100 * scale)) > 0.001 ||
       ![factor,rect.x,rect.y].every(Number.isFinite)) throw new Error('Invalid handwriting geometry.');
-  var pts = drawing.strokes[0].pts;
-  for (var i = 0; i < pts.length; i += 5) {
-    pts[i] *= factor;
-    pts[i+1] *= factor;
-    pts[i+3] *= factor;
-    pts[i+4] *= factor;
-  }
-  job.origin = { x: rect.x / scale, y: rect.y / scale };
+  return {x:rect.x / scale, y:rect.y / scale, scale:factor, canvas:scroll};
+}
+
+// Native PencilKit points per WebKit CSS point for this contact. A paged PDF
+// can have two independently zoomed canvases; only its pen-down page applies.
+function inkNativePreviewGeometry(ctx, contact, x, y) {
+  try {
+    var view = inkSurfView(ctx), t, scale, origin;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    if (ctx.kind === 'doc') {
+      if (!contact || !contact.key || !(contact.width > 0)) return null;
+      var stroke = {a:contact.key, pts:[]};
+      var target = inkCaptureDocTarget(ctx, stroke, contact.writingTarget);
+      t = inkNativeDocTransform({stroke:stroke, docTarget:target}, ctx);
+      scale = t.scale * 1000 / contact.width;
+      origin = {x:t.x + (x - contact.origin[0]) * scale, y:t.y + (y - contact.origin[1]) * scale};
+    } else {
+      var point = inkToCanvas(view, x, y);
+      t = inkMapHandwritingTransform(ctx, point[0], point[1]);
+      scale = t.scale / view.z;
+      origin = {x:t.x, y:t.y};
+    }
+    return scale > 0 && [scale,origin.x,origin.y].every(Number.isFinite) ?
+      {scale:scale, origin:origin, canvas:t.canvas} : null;
+  } catch (e) { return null; }
+}
+
+function inkBindNativeStroke(job, map) {
+  var drawing = job.mapDrawing, transform = inkMapHandwritingTransform(map, drawing.x, drawing.y);
+  inkScaleNativePoints(drawing.strokes[0].pts, transform.scale);
+  job.origin = { x: transform.x, y: transform.y };
   job.strokes = drawing.strokes;
-  job.canvas = scroll;
+  job.canvas = transform.canvas;
   job.mapCanvas = map.canvas;
   delete job.mapDrawing;
 }
@@ -249,7 +290,10 @@ function inkDrainNativeStrokes(ui) {
   ui.nativeInFlight = null;
   ui.nativeOrder = [];
   Object.keys(jobs).forEach(function (id) {
-    if (!jobs[id].submitted) inkFallbackNativeStroke(ui, jobs[id], 'The handwriting surface closed before the stroke was saved.');
+    var job = jobs[id];
+    try {
+      if (!job.submitted) inkFallbackNativeStroke(ui, job, 'The handwriting surface closed before the stroke was saved.');
+    } finally { inkSettleStrokePreview(job); }
   });
 }
 
@@ -381,11 +425,19 @@ function inkStartNativeMerge(ui) {
   }
 }
 
+function inkSettleStrokePreview(job) {
+  if (job.previewLid != null) {
+    try { inkFinishNativePreview(job, job.nativeApplied === true); }
+    catch (e) { inkLog('Finishing handwriting preview: ' + e); }
+  }
+}
+
 function inkEndNativeMerge(ui, job) {
   if (!inkActiveNativeJob(ui, job)) return;
   ui.nativeInFlight = null;
   delete ui.nativeStrokes[job.stroke.id];
   ui.nativeOrder.shift();
+  inkSettleStrokePreview(job);
   inkStartNativeMerge(ui);
   if (!ui.nativeOrder.length && typeof INK_TOOLBAR !== 'undefined' && INK_TOOLBAR) inkUpdateToolbarContext();
   if (!ui.nativeOrder.length && INK_CLOSING && INK_CLOSING.nativePending)
@@ -436,6 +488,7 @@ function inkApplyMergedMap(ui, job, stream) {
   if (!after || !expected.containsObject(after)) {
     throw new Error('MarginNote did not confirm the native drawing.');
   }
+  job.nativeApplied = true;
   if (inkActiveNativeJob(ui, job)) {
     ui.nativeRevision = { token: stream.revision, canvas: job.canvas, drawing: expected, size: resultSize };
     inkCloseMapStream(ui, job, true);

@@ -69,6 +69,30 @@ test('a paired helper distinguishes permission from event tap availability and s
   assert.equal(window.mnTabletBridgeState(), 'connected');
 });
 
+test('native frames require a paired capability and reject late replies across timeouts and disconnects', () => {
+  const {window:w, message, advance, sent, disconnect} = fixture();
+  const results = [], reply = (data, error) => results.push(data || error || 'offline');
+  const request = seq => w.mnTabletRequestPenPreview({id:'7', seq}, reply);
+  assert.equal(request(1), false);
+  message({ready:true, mapTransfer:true, penPreview:true});
+  assert.equal(request(1), true);
+  assert.deepEqual(sent.at(-1), {penPreview:{id:'7', seq:1}});
+  assert.equal(request(2), false);
+  message({penPreview:{id:'7', seq:2, image:'wrong'}});
+  message({penPreview:{id:'6', seq:1, image:'wrong'}});
+  assert.deepEqual(results, []);
+  message({penPreview:{id:'7', seq:1, image:'first'}});
+  assert.equal(request(2), true);
+  advance(451);
+  assert.equal(request(3), true);
+  message({penPreview:{id:'7', seq:2, image:'late'}});
+  message({penPreview:{id:'7', seq:3, error:'busy'}});
+  assert.equal(request(4), true);
+  disconnect();
+  assert.deepEqual(results, ['first', 'offline', 'busy', 'offline']);
+  assert.equal(request(5), false);
+});
+
 test('native copy requires the authenticated capability and a user action, and reports only a matching acknowledgement', () => {
   const { window: w, message, advance, disconnect, sent } = fixture(), control = {}, replies = [];
   const click = { isTrusted: true, currentTarget: control };

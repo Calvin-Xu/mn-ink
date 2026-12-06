@@ -86,6 +86,54 @@ function inkNibEllipse(xAngle, yAngle, strength) {
   return { xx: minor * minor + f * tx * tx, xy: f * tx * ty, yy: minor * minor + f * ty * ty };
 }
 
+function inkNewStrokeSeed() {
+  // Keep the pencil texture continuous between preview and native persistence.
+  return Math.floor(Math.random() * 0x100000000);
+}
+
+function inkValidStrokeSeed(seed) {
+  return Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff;
+}
+
+// Geometry for both WebKit's live PencilKit requests and the saved drawing.
+// Input coordinates, nominal width and origin must all use the same units.
+function inkEncodeNativeStroke(s, left, top) {
+  var options = inkFreehandOptions(s.b, s.size, s.sim, true, s.ps, s.linearPressure);
+  var out = { ink: s.b === 'marker' ? 'marker' : (s.b === 'pencil' || s.b === 'crayon' ? 'pencil' : 'pen'),
+    color: s.color, opacity: inkBrushAlpha(s.b, s.op), pts: [] };
+  if (inkValidStrokeSeed(s.seed)) out.seed = s.seed;
+  // The nib reacts only to the chosen brush's tilt response. Actual pen angle
+  // is a separate PencilKit field, even when the user turns that response off.
+  var tilt = s.rawTilt || s.tilt;
+  if (tilt) out.tilt = tilt.slice();
+  for (var i = 0; i < s.pts.length; i += 3) {
+    var p = s.pts[i + 2], factor = 0.5 + options.thinning * (p - 0.5);
+    var diameter = s.shape ? inkShapeWidth(s.b, s.size) :
+      2 * s.size * (options.easing && !s.tilt ? options.easing(factor) : factor);
+    var major = 1, minor = 1;
+    if (s.tilt && s.tiltStrength > 0) {
+      var j = i / 3 * 2, nib = inkNibEllipse(s.tilt[j], s.tilt[j + 1], s.tiltStrength);
+      var diff = Math.hypot(nib.xx - nib.yy, 2 * nib.xy);
+      major = Math.sqrt((nib.xx + nib.yy + diff) / 2);
+      minor = Math.sqrt((nib.xx + nib.yy - diff) / 2);
+    }
+    out.pts.push(s.pts[i] - left, s.pts[i + 1] - top, p, diameter * major, diameter * minor);
+  }
+  if (s.closed && out.pts.length > 5) {
+    out.pts.push.apply(out.pts, out.pts.slice(0, 5));
+    if (out.tilt) out.tilt.push(out.tilt[0], out.tilt[1]);
+  }
+  return out;
+}
+
+// Scale only spatial channels. Pressure, tilt, opacity and seed are unchanged.
+function inkScaleNativePoints(pts, scale) {
+  for (var i = 0; i < pts.length; i += 5) {
+    pts[i] *= scale; pts[i + 1] *= scale;
+    pts[i + 3] *= scale; pts[i + 4] *= scale;
+  }
+}
+
 // Sweep an elliptical nib along the smoothed centerline. For an outward normal
 // n the contact point on an ellipse is Qn / sqrt(n·Qn), where Q contains its
 // squared axis lengths. This keeps diagonal strokes and round end caps tangent

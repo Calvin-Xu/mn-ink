@@ -459,6 +459,65 @@ function inkCall(fn, arg) {
   inkJs('window.ink && ink.' + fn + '(' + JSON.stringify(arg === undefined ? null : arg) + ')');
 }
 
+// The page can keep its last PencilKit frame until the destination canvas
+// owns the stroke. A transport ack still goes out immediately for the batch.
+function inkAcknowledgeStroke(packet, stroke) {
+  var job = stroke && INK_UI.nativeStrokes && INK_UI.nativeStrokes[stroke.id];
+  if (job && job.previewLid != null && job.previewLid === packet.lid) {
+    job.previewAwaitingAck = true;
+    return;
+  }
+  inkCall('committed', {lid:packet.lid, ok:!!stroke, state:inkHistoryState()});
+}
+
+function inkFinishNativePreview(job, ok) {
+  var ui = job.previewUI;
+  if (!job.previewAwaitingAck || !ui || INK_PANES[ui.surface] !== ui) return;
+  job.previewAwaitingAck = false;
+  inkWithPage(ui, function () {
+    inkCall('committed', {lid:job.previewLid, ok:ok, state:inkHistoryState(ui)});
+  });
+}
+
+function inkReleaseNativePreview(ui, lid) {
+  if (!ui.nativeStrokes) return;
+  var ids = Object.keys(ui.nativeStrokes);
+  for (var i = 0; i < ids.length; i++) {
+    var job = ui.nativeStrokes[ids[i]];
+    if (job.previewLid !== lid || job.previewUI !== ui) continue;
+    inkRenderStroke(job.stroke);
+    inkFinishNativePreview(job, true);
+    delete job.previewLid;
+    delete job.previewUI;
+    return;
+  }
+}
+
+function inkSendNativePreviewContact(ctx, msg) {
+  var reply = {lid:msg.lid, scale:0};
+  try {
+    var contact = ctx.kind === 'doc' ? INK_UI.pdfStrokeContact : null;
+    if (INK_UI.nativeStrokeCapability && inkActiveLayer() === 'default' &&
+        (ctx.kind !== 'doc' || contact && contact.id === msg.lid && !contact.error)) {
+      var geometry = inkNativePreviewGeometry(ctx, contact, msg.x, msg.y);
+      if (geometry) {
+        reply.scale = geometry.scale;
+        // A marker blends with the underlying handwriting. The helper may
+        // reuse its existing drawing only when this exact canvas still owns it.
+        var cache = INK_UI.nativeRevision;
+        if (msg.marker && !INK_UI.nativeInFlight && cache && cache.canvas === geometry.canvas &&
+            cache.drawing.containsObject(inkGetNativeDrawing(geometry.canvas))) {
+          reply.baseRevision = cache.token;
+          reply.origin = geometry.origin;
+        }
+        var style = geometry.canvas.traitCollection && geometry.canvas.traitCollection.userInterfaceStyle;
+        if (style === 1 || style === 2) reply.appearance = style === 2 ? 'dark' : 'light';
+      }
+    }
+  } catch (e) { /* A view can detach between pen contact and this batch. */ }
+  inkCall('nativePreviewContact', reply);
+}
+
 function inkOnPageUrl(url) {
   var q = url.indexOf('?');
   if (q < 0) return;
@@ -474,7 +533,7 @@ function inkOnPageUrl(url) {
 function inkDispatchBatch(ui, data) {
   if (data.seq > ui.lastSeq) {
     var onlyView = data.msgs.every(function (m) {
-      return ['view', 'move', 'xform', 'paneContact', 'paneUsed', 'pdfStrokeContact', 'nativeHit', 'prefs', 'tabletDiagnostics', 'mapTransfer'].indexOf(m.t) >= 0;
+      return ['view', 'move', 'xform', 'paneContact', 'paneUsed', 'pdfStrokeContact', 'nativePreviewContact', 'nativePreviewRelease', 'nativeHit', 'prefs', 'tabletDiagnostics', 'mapTransfer'].indexOf(m.t) >= 0;
     });
     var views = onlyView ? inkFindViews(INK_UI.addon) : inkSync(INK_UI.addon);
     if (!views || views.topicId !== ui.topicId || !views.active ||
@@ -675,7 +734,7 @@ function inkHandleMsg(views, m) {
       if (!inkTapCard(views, m)) {
         (m.dots || []).forEach(function (d) {
           var s2 = inkCommitStroke(views, d);
-          inkCall('committed', { lid: d.lid, ok: !!s2, state: inkHistoryState() });
+          inkAcknowledgeStroke(d, s2);
         });
       } else {
         (m.dots || []).forEach(function (d) { inkCall('committed', { lid: d.lid, ok: false, state: inkHistoryState() }); });
@@ -714,11 +773,17 @@ function inkHandleMsg(views, m) {
     case 'holdDot':
       INK_UI.heldDot = m.stroke;
       break;
+    case 'nativePreviewContact':
+      inkSendNativePreviewContact(views.active, m);
+      break;
+    case 'nativePreviewRelease':
+      inkReleaseNativePreview(INK_UI, m.lid);
+      break;
     case 'stroke': {
       if (INK_UI.flushedDot === m.lid) break;
       if (INK_UI.heldDot && INK_UI.heldDot.lid === m.lid) INK_UI.heldDot = null;
       var s = inkCommitStroke(views, m, pdfPage);
-      inkCall('committed', { lid: m.lid, ok: !!s, state: inkHistoryState() });
+      inkAcknowledgeStroke(m, s);
       if (s && s.shape) inkCall('nodes', inkSnapNodes(views));
       if (!s) inkCall('error', inkPageWriteError(views.active, m));
       if (INK_TOOLBAR !== INK_UI) inkUpdateToolbarContext();
@@ -738,7 +803,7 @@ function inkHandleMsg(views, m) {
         break;
       }
       var s3 = inkCommitStroke(views, m.stroke, pdfPage);
-      inkCall('committed', { lid: m.stroke.lid, ok: !!s3, state: inkHistoryState() });
+      inkAcknowledgeStroke(m.stroke, s3);
       if (!s3) inkCall('error', inkPageWriteError(views.active, m.stroke));
       break;
     }

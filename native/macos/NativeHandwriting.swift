@@ -28,6 +28,7 @@ enum NativeHandwriting {
         let opacity: Double
         let pts: [Double] // Repeating x, y, pressure, width, height.
         let tilt: [Double]? // Two axis angles per point when tilt is available.
+        var seed: UInt32? = nil // Keep PencilKit's brush texture stable through pen-up.
     }
     struct Request: Decodable {
         let id: String
@@ -57,6 +58,7 @@ enum NativeHandwriting {
     struct Envelope: Decodable {
         let copyNativeHandwriting: Request?
         let mapTransfer: NativeMapTransfer.Command?
+        let penPreview: NativePenPreview.Request?
     }
     struct ResultMessage: Encodable {
         struct Result: Encodable { let id: String; let ok: Bool; let strokes: Int?; let error: String? }
@@ -73,7 +75,7 @@ enum NativeHandwriting {
         return (drawing.dataRepresentation(), drawing.strokes.count)
     }
 
-    private static func makeDrawing(_ strokes: [Stroke]?) throws -> PKDrawing {
+    static func makeDrawing(_ strokes: [Stroke]?) throws -> PKDrawing {
         guard let strokes, !strokes.isEmpty else { throw Failure.invalid }
         guard strokes.count <= strokeLimit else { throw Failure.large }
         var totalPoints = 0
@@ -121,8 +123,13 @@ enum NativeHandwriting {
                                             size: CGSize(width: w, height: h), opacity: stroke.opacity,
                                             force: p, azimuth: azimuth, altitude: altitude))
             }
-            native.append(PKStroke(ink: PKInk(kind, color: color),
-                                   path: PKStrokePath(controlPoints: points, creationDate: Date())))
+            let ink = PKInk(kind, color: color)
+            let path = PKStrokePath(controlPoints: points, creationDate: Date())
+            if let seed = stroke.seed, #available(macOS 13.0, *) {
+                native.append(PKStroke(ink: ink, path: path, randomSeed: seed))
+            } else {
+                native.append(PKStroke(ink: ink, path: path))
+            }
         }
         // Pen, pencil and marker are compatible with the original PencilKit
         // format. Keep this as an editable drawing, with no image fallback.
