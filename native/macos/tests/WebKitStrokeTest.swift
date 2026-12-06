@@ -224,6 +224,35 @@ private enum WebKitStrokeTest {
                      return [Math.floor(b.x + b.width / 2), Math.floor(b.y + b.height / 2)]; })()
             """, in: web) as? [Int], button.count == 2 else { throw Failure("Could not locate the toolbar grip") }
         try stroke(x: button[0], y: button[1], deliverDOM: false)
+        func packetTap(_ point: [Int]) throws {
+            try send(.leftMouseDown, x: point[0], y: point[1], pressure: 0.3, deliverDOM: false)
+            try send(.leftMouseUp, x: point[0], y: point[1], pressure: 0, deliverDOM: false)
+        }
+        try packetTap(button)
+        try wait(until: { (try? evaluate("popover?.key", in: web)) as? String == "placement" },
+                 for: "packet-only tap to open toolbar placement")
+        guard let leftDock = try evaluate("""
+            (() => { const r = popover.node.querySelector('button').getBoundingClientRect();
+                     return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]; })()
+            """, in: web) as? [Int], leftDock.count == 2 else { throw Failure("Could not locate placement choice") }
+        try packetTap(leftDock)
+        try wait(until: { (try? evaluate("!popover && prefs.barX === 0", in: web)) as? Bool == true },
+                 for: "packet-only tap on the popover choice")
+        guard let track = try evaluate("""
+            (() => { const tool = bar.querySelector('[data-key="' + prefs.tool + '"]');
+                togglePopover('slot', tool);
+                const slider = Array.from(popover.node.querySelectorAll('input[type=range]')).at(-1);
+                slider.scrollIntoView({block:'center'});
+                const r = slider.getBoundingClientRect(), y = Math.round(r.y + r.height / 2);
+                return [Math.ceil(r.left + r.width * .3), Math.floor(r.right - 2), y]; })()
+            """, in: web) as? [Int], track.count == 3 else { throw Failure("Could not locate pressure slider") }
+        try send(.leftMouseDown, x: track[0], y: track[2], pressure: 0.18, deliverDOM: false)
+        try send(.leftMouseDragged, x: track[1], y: track[2], pressure: 0.5, deliverDOM: false)
+        try send(.leftMouseUp, x: track[1], y: track[2], pressure: 0, deliverDOM: false)
+        try wait(until: { host.messages.contains { message in
+            message["t"] as? String == "prefs" && (message["prefs"] as? [String: Any])?["pressureSens"] as? Int == 100
+        } }, for: "packet-only slider drag to save pressure sensitivity")
+        _ = try evaluate("closePopover(); true", in: web)
 
         // The parent window is wider and taller than the WebKit drawing view.
         // Move the active pane, then verify local pixel coordinates on the wire.
@@ -255,12 +284,12 @@ private enum WebKitStrokeTest {
             throw Failure("Unexpected drawing operations or extra DOM input: \(sequence)")
         }
         for item in ink() {
-            guard item["sim"] as? Bool == false, let points = item["pts"] as? [Double] else {
+            guard item["sim"] as? Bool == false, item["linearPressure"] as? Bool == true, let points = item["pts"] as? [Double] else {
                 throw Failure("Stroke used simulated pressure: \(item)")
             }
             let pressures = stride(from: 2, to: points.count, by: 3).map { points[$0] }
-            guard let first = pressures.first, let last = pressures.last, first < 0.35, last > 0.90,
-                  pressures.contains(where: { (0.6...0.87).contains($0) }) else {
+            guard let first = pressures.first, let last = pressures.last, abs(first - 0.12) < 0.01, abs(last - 0.90) < 0.01,
+                  pressures.contains(where: { abs($0 - 0.56) < 0.01 }) else {
                 throw Failure("Pressure ramp was lost: \(pressures)")
             }
             print("Native pressure preserved in stroke:", pressures)

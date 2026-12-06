@@ -83,7 +83,7 @@ test('commit replaces only dirty groups, in one undo step', () => {
   w.ctx.INK_STORE = { topicId: 'T', noteId: note.noteId, strokes: [stroke('a', 'C1'), stroke('b', 'C2')], byId: {}, dirty: { C1: true, C2: true }, file: false, sig: '' };
   vm.runInContext('inkCommit("书写")', w.ctx);
   assert.equal(note.comments.length, 3);
-  const tabletStroke = { ...stroke('c', 'C1'), b: 'fountain', ps: 0.8, sim: false, pts: [0, 0, 0.19, 1, 1, 0.99] };
+  const tabletStroke = { ...stroke('c', 'C1'), b: 'fountain', ps: 0.8, sim: false, linearPressure: true, pts: [0, 0, 0.1628, 1, 1, 0.8912] };
   w.ctx.INK_STORE.strokes.push(tabletStroke);
   w.ctx.INK_STORE.dirty = { C1: true };
   const before = w.undo.length;
@@ -94,6 +94,8 @@ test('commit replaces only dirty groups, in one undo step', () => {
   const restored = back.find((s) => s.id === tabletStroke.id);
   assert.deepEqual(restored.pts, tabletStroke.pts);
   assert.equal(restored.ps, tabletStroke.ps);
+  assert.equal(restored.linearPressure, true);
+  assert.equal(back.find((s) => s.id === 'a').linearPressure, undefined);
   assert.equal(Boolean(restored.sim), false);
   assert.equal(note.comments.length, 3);
 });

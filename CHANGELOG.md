@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.8 — 2026-12-06 · macOS tablet fork
+
+- Fountain Pen now responds across a wider pressure range, including at firm pressure. The sensitivity slider previews the brush response. Existing strokes keep their original appearance in this version.
+- The XPPen tip can tap MN Ink toolbar and popover buttons and adjust sliders when MarginNote delivers tablet samples without a normal click. The add-on checks the control under the tip before applying the change.
+- Tablet diagnostics are opt-in for each drawing session under the gear menu. The selection follows you between the PDF and mind map until you close the drawing toolbar.
+
 ## v0.5.7 — 2026-12-06 · macOS tablet fork
 
 - The macOS bridge can reuse a development signing identity across updates. Its status now distinguishes macOS Input Monitoring approval from starting the tablet listener.

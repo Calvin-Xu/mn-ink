@@ -70,8 +70,14 @@
   }
 
   var contacts = new Map(), owned = [], recentDOM = [], ignoredPointers = new Set();
+  var controlDown = null, controlClicks = [], tapSlop = 8, maxTapDuration = 550;
   function status(text) { if (window.mnInkNativeStatus) window.mnInkNativeStatus(text); }
   function xy(sample) { return sample.pos && window.mnInkNativeXY && window.mnInkNativeXY(sample.pos); }
+  function controlAt(sample) {
+    var p = xy(sample);
+    return !sample.eraser && p && window.mnInkNativeControl && window.mnInkNativeControl(p);
+  }
+  function near(p, q) { return p && q && Math.hypot(p.x - q.x, p.y - q.y) <= tapSlop; }
   function closeTo(sample, e) {
     var p = xy(sample);
     return !p || !Number.isFinite(e.clientX) || Math.hypot(p.x - e.clientX, p.y - e.clientY) < 18;
@@ -79,6 +85,7 @@
   function forget(c) {
     clearTimeout(c.timer);
     clearTimeout(c.expiry);
+    if (c.previewValue != null && c.control.value === c.previewValue) c.control.mnInkPreview(c.initialValue);
     contacts.delete(c.down.sequence);
   }
   function finish(c, cancel) {
@@ -91,17 +98,59 @@
   function checkStart(sample) {
     return window.mnInkNativeCheck ? window.mnInkNativeCheck(sample.pos, sample.eraser) : 'unavailable';
   }
+  function changedTarget(c) {
+    return c.control ? (controlAt(c.down) !== c.control && 'toolbar changed') : checkStart(c.down);
+  }
+  function requestHit(c, id, pos) {
+    c.hitID = id;
+    c.expiry = setTimeout(function () {
+      status('target check expired'); forget(c); playContacts();
+    }, 1500);
+    window.mnInkNativeRequest(id, pos);
+  }
+  function takeOwnership(c) {
+    usedSequence = Math.max(usedSequence, c.down.sequence);
+    owned.push(c);
+    if (owned.length > 12) owned.shift();
+  }
   function playContacts() {
     // Keep short dots in order when more than one hit-test is in flight.
     for (var c of contacts.values()) {
       if (!c.allowed) break;
+      if (c.control) {
+        var p = xy(c.lastSample);
+        if (changedTarget(c) || controlAt(c.lastSample) !== c.control) { forget(c); continue; }
+        if (!c.ended) {
+          if (c.range) {
+            if (c.previewValue == null) c.initialValue = c.control.value;
+            c.control.mnInkPreview(c.control.mnInkValueAt(p.x));
+            c.previewValue = c.control.value;
+          }
+          break;
+        }
+        // Both ends must hit this WebView in the native view hierarchy. The
+        // paired helper sends positions only during contact, never in hover.
+        if (!c.liftAllowed) {
+          if (!c.hitID) requestHit(c, -c.down.sequence, c.lastSample.pos);
+          break;
+        }
+        forget(c);
+        takeOwnership(c);
+        if (c.range) {
+          var before = c.control.value;
+          c.control.mnInkPreview(c.control.mnInkValueAt(p.x));
+          if (c.control.value !== before) {
+            c.control.dispatchEvent(new Event('input', { bubbles: true }));
+            c.control.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        } else c.control.click();
+        continue;
+      }
       if (!c.started) {
         var reason = checkStart(c.down);
         if (reason) { status(reason); forget(c); continue; }
         c.started = true;
-        usedSequence = Math.max(usedSequence, c.down.sequence);
-        owned.push(c);
-        if (owned.length > 12) owned.shift();
+        takeOwnership(c);
       }
       var packets = c.buffer;
       c.buffer = [];
@@ -128,33 +177,47 @@
         return !d.claimed && Math.abs(epoch(d.event) - s.t) <= downTolerance && closeTo(s, d.event);
       });
       if (paired) { paired.claimed = true; return; }
-      var reason = checkStart(s);
+      var control = controlAt(s);
+      var reason = !control && checkStart(s);
       if (reason) { status(reason); return; }
-      var c = { down: s, buffer: [s], started: false, ended: false };
+      var c = { down: s, buffer: [s], started: false, ended: false, control: control,
+        range: control && control.type === 'range', lastSample: s, startPoint: xy(s) };
       contacts.set(s.sequence, c);
       c.timer = setTimeout(function () {
         if (!contacts.has(s.sequence)) return;
-        var reason = checkStart(s);
+        var reason = changedTarget(c);
         if (reason) { status(reason); forget(c); playContacts(); return; }
         status('checking pen target');
-        c.expiry = setTimeout(function () {
-          status('target check expired'); forget(c); playContacts();
-        }, 1500);
-        window.mnInkNativeRequest(s.sequence, s.pos);
+        requestHit(c, s.sequence, s.pos);
       }, maxWait);
     } else {
       var c = contacts.get(s.sequence);
       if (!c || c.ended || (s.phase !== 'move' && s.phase !== 'up')) return;
-      c.buffer.push(s);
-      if (!s.contact || !s.pos) c.ended = true;
+      if (c.control) {
+        var badPoint = (s.contact || s.pos) && (controlAt(s) !== c.control || (!c.range && !near(c.startPoint, xy(s))));
+        if (s.eraser || s.t < c.down.t || (!c.range && s.t - c.down.t > maxTapDuration) ||
+            (s.phase === 'move') !== s.contact || badPoint) {
+          forget(c);
+        } else if (s.phase === 'up') {
+          if (s.pos) c.lastSample = s;
+          c.upTime = s.t;
+          c.ended = true;
+          if (controlClicks.some(function (click) { return matchesControlClick(c, click); })) forget(c);
+        } else c.lastSample = s;
+      } else {
+        c.buffer.push(s);
+        if (!s.contact || !s.pos) c.ended = true;
+      }
     }
     playContacts();
   }
   window.mnTabletNativeHit = function (result) {
-    var c = result && contacts.get(result.id);
-    if (!c || c.allowed) return;
+    var c = result && contacts.get(Math.abs(result.id));
+    if (!c || c.hitID !== result.id) return;
     clearTimeout(c.expiry);
-    if (result.ok) c.allowed = true;
+    c.hitID = null;
+    if (result.ok && result.id < 0) c.liftAllowed = true;
+    else if (result.ok) c.allowed = true;
     else { status(result.reason || 'over a native control'); forget(c); }
     playContacts();
   };
@@ -163,6 +226,69 @@
     if (c && !c.started) forget(c);
     usedSequence = Math.max(usedSequence, sample.sequence);
   }
+  function rememberDOM(event, claimed) {
+    var dom = { event: event, claimed: claimed };
+    recentDOM.push(dom);
+    if (recentDOM.length > 12) recentDOM.shift();
+    return dom;
+  }
+  function primaryActivation(e) {
+    return e.isTrusted && e.button === 0 && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
+  }
+  document.addEventListener('pointerdown', function (e) {
+    if (!primaryActivation(e) || e.isPrimary === false) return;
+    controlDown = { x: e.clientX, y: e.clientY, t: epoch(e) };
+    var control = window.mnInkNativeControl && window.mnInkNativeControl(controlDown);
+    if (!control) return;
+    var s = matchingDown(controlDown.t, e.pointerType);
+    var claimed = !!(s && closeTo(s, e));
+    if (control.type === 'range') {
+      // The range's default action begins on press. A delayed echo of a
+      // completed native drag must not move the thumb back to the start.
+      if (!claimed && owned.some(function (c) {
+        return c.control === control && near(c.startPoint, controlDown) && controlDown.t >= c.down.t - downTolerance &&
+          controlDown.t <= c.upTime;
+      })) {
+        e.preventDefault(); e.stopImmediatePropagation(); return;
+      }
+      for (var c of contacts.values()) if (c.control === control) forget(c);
+    }
+    if (claimed) claimDOM(s);
+    rememberDOM(e, claimed);
+  }, true);
+  document.addEventListener('input', function (e) {
+    if (!e.isTrusted) return;
+    for (var c of contacts.values()) if (c.range && c.control === e.target) {
+      c.previewValue = null;
+      forget(c);
+    }
+  }, true);
+  function matchesControlClick(c, click) {
+    return click.t >= c.down.t - 2 && Math.abs(click.t - c.upTime) <= downTolerance &&
+      near(xy(c.lastSample), click) && (!click.down || (click.down.t >= c.down.t - downTolerance &&
+      click.down.t <= c.upTime + 2));
+  }
+  document.addEventListener('click', function (e) {
+    // Keyboard / accessibility activation and our own button.click() pass
+    // through. Compare physical timestamps so delivery order can vary.
+    if (!primaryActivation(e) || !e.detail) return;
+    var click = { x: e.clientX, y: e.clientY, t: epoch(e) };
+    if (controlDown && click.t >= controlDown.t && click.t - controlDown.t <= maxTapDuration &&
+        near(controlDown, click)) click.down = controlDown;
+    controlDown = null;
+    if (owned.some(function (c) { return c.control && matchesControlClick(c, click); })) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (!window.mnInkNativeControl || !window.mnInkNativeControl(click)) return;
+    controlClicks.push(click);
+    if (controlClicks.length > 12) controlClicks.shift();
+    for (var c of contacts.values()) {
+      if (c.control && c.ended && matchesControlClick(c, click)) forget(c);
+    }
+    playContacts();
+  }, true);
   function duplicateDOM(e, t) {
     var id = e.pointerType + ':' + e.pointerId;
     if (e.type !== 'pointerdown') {
@@ -215,9 +341,7 @@
         if (!start && canWait) break;
         if (start && !closeTo(start, e)) start = null;
         if (start) claimDOM(start);
-        var dom = { event: e, claimed: !!start };
-        recentDOM.push(dom);
-        if (recentDOM.length > 12) recentDOM.shift();
+        var dom = rememberDOM(e, !!start);
         stroke = { pointer: e.pointerId, kind: e.pointerType, time: t, start: start, dom: dom };
       } else if (e.type === 'pointermove' && stroke && stroke.start &&
                  canWait && !contactAt(t, 4)) {
@@ -255,7 +379,7 @@
       // A quick dot may already be up while we await its hit-test.
       if (discardPending || !c.ended) finish(c, true);
     }
-    if (discardPending) { owned = []; recentDOM = []; ignoredPointers.clear(); }
+    if (discardPending) { owned = []; recentDOM = []; controlClicks = []; controlDown = null; ignoredPointers.clear(); }
     // A proximity exit can arrive after WebKit already enqueued the *next*
     // tip's down. Finish only the old gesture against its old samples.
     var nextDown = pending.findIndex(function (item) { return item.event.type === 'pointerdown'; });

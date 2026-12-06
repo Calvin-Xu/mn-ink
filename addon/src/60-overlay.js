@@ -29,6 +29,7 @@ function inkPickSurface(views, wanted) {
 }
 
 function inkOpenOverlay(addon, wanted) {
+  var tabletDiagnostics = !!(INK_UI && INK_UI.addon === addon && INK_UI.tabletDiagnostics);
   if (INK_UI) inkCloseOverlay();
   var views = inkSync(addon);
   if (views && INK_MN_NATIVE) {
@@ -55,7 +56,7 @@ function inkOpenOverlay(addon, wanted) {
   ctx.host.superview.insertSubviewAboveSubview(web, ctx.host);
   var macHost = Application.sharedInstance().osType === 2;
   INK_UI = { web: web, delegate: delegate, addon: addon, pageId: inkNewId(), lastSeq: 0, surface: surface, macHost: macHost,
-    macCapsule: macHost && parseInt(inkApp().appVersion, 10) >= 5 };
+    tabletDiagnostics: tabletDiagnostics, macCapsule: macHost && parseInt(inkApp().appVersion, 10) >= 5 };
   var html = INK_PAGE_HTML.replace('/*@@TABLET_HOST@@*/ true', String(macHost))
     .replace('/*@@INK_PAGE_ID@@*/ null', JSON.stringify(INK_UI.pageId));
   web.loadHTMLStringBaseURL(html, null);
@@ -274,7 +275,7 @@ function inkHandleMsg(views, m) {
         prefs: inkLoadPrefs(), view: inkViewInfo(views), state: inkHistoryState(), nodes: inkSnapNodes(views),
         surface: INK_UI.surface, surfaces: { map: !!views.map, doc: !!views.doc }, clip: !!(INK_CLIP && INK_CLIP.length),
         storage: INK_STORE && INK_STORE.file ? 'file' : 'notebook', version: INK_VERSION, layers: inkLayersInfo(),
-        cards: cards, macHost: INK_UI.macHost, nativeViewport: viewport,
+        cards: cards, macHost: INK_UI.macHost, nativeViewport: viewport, tabletDiagnostics: INK_UI.tabletDiagnostics,
         toolbarInsets: INK_UI.macCapsule ? inkToolbarInsets(INK_UI.web) : null
       });
       break;
@@ -424,6 +425,9 @@ function inkHandleMsg(views, m) {
       views = inkFindViews(INK_UI.addon) || views;
       inkCall('layers', inkLayersInfo());
       inkPushState(views, { nodes: true, sel: true });
+      break;
+    case 'tabletDiagnostics':
+      INK_UI.tabletDiagnostics = m.enabled === true;
       break;
     case 'prefs':
       inkSavePrefs(m.prefs);

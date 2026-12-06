@@ -39,16 +39,26 @@ function inkShapeWidth(brush, size) {
 // perfect-freehand options. `size` is the nominal width in the units of the
 // points; `simulate` = the input device has no pressure (mouse, finger).
 // `sens` (0–1, default 0.6) scales how strongly pressure changes the width.
-function inkFreehandOptions(brush, size, simulate, last, sens) {
+function inkFreehandOptions(brush, size, simulate, last, sens, linearPressure) {
   var b = INK_BRUSHES[brush] || INK_BRUSHES.fountain;
   var k = sens == null ? 1 : Math.max(0, Math.min(1.6, sens / 0.6));
+  var thinning = Math.min(0.95, b.thinning * k);
+  if (linearPressure) {
+    // Use the entire sensitivity slider, including brushes that used to hit
+    // the thinning cap before 100%. Keep each brush's characteristic 60% range.
+    var amount = sens == null ? 0.6 : Math.max(0, Math.min(1, sens));
+    var full = Math.min(0.95, b.thinning / 0.6);
+    thinning = amount <= 0.6 ? b.thinning * amount / 0.6
+      : b.thinning + (full - b.thinning) * (amount - 0.6) / 0.4;
+  }
   var o = {
-    size: size, thinning: Math.min(0.95, b.thinning * k), smoothing: b.smoothing, streamline: b.streamline,
+    size: size, thinning: thinning, smoothing: b.smoothing, streamline: b.streamline,
     simulatePressure: brush === 'marker' ? false : !!simulate, last: !!last,
     start: { cap: true, taper: 0 }, end: { cap: true, taper: 0 }
   };
-  if (b.ease === 'sine') o.easing = function (t) { return Math.sin((t * Math.PI) / 2); };
-  if (b.ease === 'cubic') o.easing = function (t) { return t * t * (3 - 2 * t); };
+  // Older strokes store pre-curved pressures and must retain their geometry.
+  if (!linearPressure && b.ease === 'sine') o.easing = function (t) { return Math.sin((t * Math.PI) / 2); };
+  if (!linearPressure && b.ease === 'cubic') o.easing = function (t) { return t * t * (3 - 2 * t); };
   if (b.taper) {
     o.start = { cap: true, taper: size * b.taper * 0.5 };
     o.end = { cap: true, taper: size * b.taper };

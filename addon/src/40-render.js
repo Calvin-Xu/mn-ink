@@ -180,7 +180,7 @@ function inkOnSurface(s, ctx) {
 function inkStrokeOutline(s) {
   var k = s.k || 1;
   var pts = inkTriples(s.pts).map(function (p) { return [p[0] * k, p[1] * k, p[2]]; });
-  var outline = INK_FREEHAND.getStroke(pts, inkFreehandOptions(inkBrushOf(s.tool, s.b), s.w * k, s.sim, true, s.ps));
+  var outline = INK_FREEHAND.getStroke(pts, inkFreehandOptions(inkBrushOf(s.tool, s.b), s.w * k, s.sim, true, s.ps, s.linearPressure));
   return outline.map(function (p) { return [p[0] / k, p[1] / k]; });
 }
 

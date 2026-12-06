@@ -45,7 +45,7 @@ function inkRound(n) {
 
 function inkCopyStroke(s) {
   return {
-    id: s.id, tool: s.tool, b: s.b, color: s.color, w: s.w, k: s.k, ps: s.ps, sim: s.sim, shape: s.shape,
+    id: s.id, tool: s.tool, b: s.b, color: s.color, w: s.w, k: s.k, ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, shape: s.shape,
     closed: s.closed, dash: s.dash, fill: s.fill, op: s.op, l: s.l, a: s.a, pts: s.pts ? s.pts.slice() : []
   };
 }
@@ -121,7 +121,7 @@ function inkMakeStroke(base, absPts, ctx, v, forceKey) {
   return s;
 }
 
-// m: { tool, b, color, size, ps, sim, shape, closed, dash, pts: [x, y, p, …] } in screen units.
+// m: { tool, b, color, size, ps, sim, linearPressure, shape, closed, dash, pts: [x, y, p, …] } in screen units.
 function inkCommitStroke(views, m) {
   var ctx = views.active;
   var v = inkView(views);
@@ -134,7 +134,7 @@ function inkCommitStroke(views, m) {
   var tool = m.tool === 'marker' ? 'marker' : 'pen';
   var s = inkMakeStroke({
     id: inkNewId(), tool: tool, b: inkBrushOf(tool, m.b), color: String(m.color || '#1d1d1f'), w: m.size / v.z,
-    ps: m.ps == null ? null : m.ps, sim: !!m.sim, shape: !!m.shape, closed: !!m.closed, dash: !!m.dash,
+    ps: m.ps == null ? null : m.ps, sim: !!m.sim, linearPressure: m.linearPressure === true, shape: !!m.shape, closed: !!m.closed, dash: !!m.dash,
     op: m.op == null || m.op >= 1 ? null : m.op, l: inkActiveLayer()
   }, pts, ctx, v, inkBindTarget(views));
   if (!s) return null;
@@ -820,7 +820,7 @@ function inkSelectionDrawing(views) {
     });
     return {
       tool: s.tool, b: inkBrushOf(s.tool, s.b), color: s.color, op: s.op == null ? 1 : s.op, size: s.w * o.s * v.z,
-      ps: s.ps, sim: s.sim, shape: !!s.shape, closed: !!s.closed, dash: !!s.dash, pts: pts
+      ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, shape: !!s.shape, closed: !!s.closed, dash: !!s.dash, pts: pts
     };
   });
 }

@@ -214,6 +214,7 @@
     padding: 4px 7px; border-radius: 6px; background: var(--bar); color: var(--ink);
     font: 11px ui-monospace, monospace; box-shadow: var(--shadow);
   }
+  #tabletReadout[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -227,7 +228,7 @@
 </div>
 <div id="pastebar" class="float"><button id="pasteBtn">粘贴</button></div>
 <div id="toast"></div>
-<output id="tabletReadout" hidden>Draw a stroke to inspect pen input.</output>
+<output id="tabletReadout" aria-live="off" hidden></output>
 <script>
 'use strict';
 /*@@FREEHAND@@*/
@@ -269,7 +270,7 @@ var DEFAULT_PREFS = {
   ruler: false, rulerState: null,
   bindSelected: false, doubleTapFocus: true, gestures: true, scribbleErase: true,
   takeover: true, surface: 'map',
-  barTop: false, barDock: 'vertical', barX: 1, barY: 0.5, tabletDiagnostics: false
+  barTop: false, barDock: 'vertical', barX: 1, barY: 0.5
 };
 var GRID_STEPS = [40, 64, 100];     // surface units
 var HOLD_MS = 450;                  // pen held still this long → snap to a shape
@@ -557,7 +558,7 @@ function paintStroke(c, s, extraAlpha) {
   }
   var pts = s.pts;
   if (s === active && predicted.length) pts = pts.concat(predicted);
-  var o = INK_FREEHAND.getStroke(pts, inkFreehandOptions(s.brush, s.size, s.sim, !!s.done, s.ps));
+  var o = INK_FREEHAND.getStroke(pts, inkFreehandOptions(s.brush, s.size, s.sim, !!s.done, s.ps, s.linearPressure));
   if (o.length < 3) { c.restore(); return; }
   tracePolygon(c, o);
   c.globalAlpha = info.grain ? alpha * 0.72 : alpha;
@@ -876,18 +877,24 @@ function tabletInput(e) {
 }
 
 function inkPressure(p) {
-  if (p === null) return 0.5;
-  // Pencil reports light writing as ~0.1–0.4; lift it so normal writing is not hairline.
-  p = 1 - (1 - p) * (1 - p);
-  return Math.max(0.05, Math.min(1, p));
+  return p == null ? 0.5 : Math.max(0, Math.min(1, p));
 }
 
-var tabletReadout = document.getElementById('tabletReadout'), tabletRange = null;
+var tabletReadout = document.getElementById('tabletReadout'), tabletRange = null, tabletDiagnostics = false;
 var nativeViewport = null, replayEvent = null, replaySample = null, nativeCount = 0, nativeOutcome = '', tabletText = '';
 function renderTabletStatus() {
-  if (prefs.tabletDiagnostics) tabletReadout.textContent = [tabletText, nativeOutcome].filter(Boolean).join(' · ') || 'Draw a stroke to inspect pen input.';
+  if (tabletDiagnostics) tabletReadout.textContent = [tabletText, nativeOutcome].filter(Boolean).join(' · ') || 'Draw a stroke to inspect pen input.';
+}
+function setTabletDiagnostics(enabled) {
+  tabletDiagnostics = enabled === true;
+  tabletReadout.hidden = !tabletDiagnostics;
+  tabletRange = null;
+  nativeCount = 0;
+  tabletText = nativeOutcome = tabletReadout.textContent = '';
+  renderTabletStatus();
 }
 window.mnInkNativeStatus = function (status) {
+  if (!tabletDiagnostics) return;
   if (status === 'captured') nativeCount++;
   nativeOutcome = (surface === 'map' ? 'Mind map' : 'PDF') + ' · ' + status + ' · captured ' + nativeCount;
   renderTabletStatus();
@@ -902,6 +909,16 @@ window.mnInkNativeXY = function (pos) {
 window.mnInkNativeInside = function (p) {
   return !leavingPage && !document.hidden && p.x >= 0 && p.y >= 0 && p.x < W && p.y < H &&
     document.elementFromPoint(p.x, p.y) === cv;
+};
+window.mnInkNativeControl = function (p) {
+  if (!p || leavingPage || document.hidden || penId !== null || touches.size || barDrag) return null;
+  var hit = document.elementFromPoint(p.x, p.y);
+  // SVG icons and brush previews are children of their buttons. An inline
+  // text field inside the rename button still owns its own input.
+  if (hit && hit.matches('input[type=range]:enabled') && hit.mnInkPreview && popover && popover.node.contains(hit)) return hit;
+  if (!hit || hit.closest('input, textarea, select, [contenteditable]')) return null;
+  var b = hit.closest('button:enabled');
+  return b && (bar.contains(b) || (popover && popover.node.contains(b))) ? b : null;
 };
 window.mnInkNativeCheck = function (pos, inverted) {
   var p = window.mnInkNativeXY(pos);
@@ -929,7 +946,7 @@ window.mnInkNativeEvent = function (phase, p, sample, id) {
   } finally { replayEvent = null; replaySample = null; }
 };
 function reportTabletInput(e, input) {
-  if (!prefs.tabletDiagnostics) return;
+  if (!tabletDiagnostics) return;
   var p = input.pressure === null ? e.pressure : input.pressure;
   if (e.type === 'pointerdown' || !tabletRange || tabletRange.source !== input.source) {
     tabletRange = { min: p, max: p, source: input.source };
@@ -1146,7 +1163,7 @@ function canvasMove(e, coalesced, forecast) {
   predicted = [];
   if (active && !active.shape && !active.ruler && forecast) {
     forecast.forEach(function (pe) {
-      var p = pe.pointerType === 'pen' ? inkPressure(pe.pressure) : active.pts[active.pts.length - 1][2];
+      var p = !nativeContact && pe.pointerType === 'pen' ? inkPressure(pe.pressure) : active.pts[active.pts.length - 1][2];
       predicted.push([pe.clientX, pe.clientY, p]);
     });
   }
@@ -1307,6 +1324,7 @@ function startTool(e, edge, input) {
     active = {
       lid: ++lidSeq, tool: st.tool, slot: src, isShapeTool: tool === 'shape', brush: st.brush, color: st.color, size: st.size, op: st.op,
       ps: prefs.pressureSens / 100, sim: input.pressure === null || st.tool === 'marker',
+      linearPressure: input.pressure !== null && st.tool === 'pen',
       dash: tool === 'shape' && prefs.shapeDash,
       pts: [], shape: null, base: null, p0: null, still: [x, y], t0: performance.now(),
       ruler: edge ? { side: edge.side } : null
@@ -1404,9 +1422,13 @@ function moveTool(e) {
       return;
     }
     var lastPressure = active.pts[active.pts.length - 1][2];
-    var p = input.pressure === null ? lastPressure : inkPressure(input.pressure);
+    // WebKit sometimes supplies its own pen pressure between bridge packets.
+    // Keep one pressure scale throughout a contact, including its predicted tip.
+    var holdPressure = input.pressure === null || (nativeContact && input.source !== 'native');
+    var p = holdPressure ? lastPressure : inkPressure(input.pressure);
     if (active.sim && active.tool === 'pen' && input.pressure !== null) {
       active.sim = false;
+      active.linearPressure = true;
       active.pts.forEach(function (point) { point[2] = p; });
     }
     pushPoint(x, y, p);
@@ -1486,11 +1508,11 @@ function strokeMsg(s) {
     s.shape.pts.forEach(function (p) { flat.push(round(p[0]), round(p[1]), 0.5); });
   } else {
     if (s.pts.length === 1) s.pts.push([s.pts[0][0] + 0.5, s.pts[0][1] + 0.5, s.pts[0][2]]);
-    s.pts.forEach(function (p) { flat.push(round(p[0]), round(p[1]), Math.round(p[2] * 100) / 100); });
+    s.pts.forEach(function (p) { flat.push(round(p[0]), round(p[1]), Math.round(p[2] * 10000) / 10000); });
   }
   return {
     t: 'stroke', lid: s.lid, tool: s.tool, b: s.brush, color: s.color, size: s.size, op: s.op,
-    ps: s.shape ? null : s.ps, sim: s.sim, shape: !!s.shape, closed: !!(s.shape && s.shape.closed), dash: !!(s.shape && s.dash), pts: flat
+    ps: s.shape ? null : s.ps, sim: s.sim, linearPressure: !s.shape && s.linearPressure, shape: !!s.shape, closed: !!(s.shape && s.shape.closed), dash: !!(s.shape && s.dash), pts: flat
   };
 }
 
@@ -1662,7 +1684,7 @@ function renderCardImage(list) {
   list.forEach(function (s) {
     var pts = [];
     for (var i = 0; i + 2 < s.pts.length; i += 3) pts.push([s.pts[i], s.pts[i + 1], s.pts[i + 2]]);
-    var st = { brush: s.b, color: s.color, size: s.size, op: s.op, ps: s.ps, sim: s.sim, done: true, dash: s.dash, pts: pts };
+    var st = { brush: s.b, color: s.color, size: s.size, op: s.op, ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, done: true, dash: s.dash, pts: pts };
     if (s.shape) st.shape = { pts: pts.map(function (p) { return [p[0], p[1]]; }), closed: s.closed };
     paintStroke(x, st);
   });
@@ -2184,6 +2206,18 @@ function slider(label, min, max, step, value, fmt, onInput) {
   input.min = min; input.max = max; input.step = step; input.value = value;
   var out = el('output');
   out.textContent = fmt(value);
+  // Native-only drags can preview the thumb and label before the host approves
+  // the lift. Keep preference changes in the same input handler as WebKit.
+  input.mnInkPreview = function (value) {
+    input.value = value;
+    out.textContent = fmt(input.valueAsNumber);
+  };
+  input.mnInkValueAt = function (x) {
+    var r = input.getBoundingClientRect(), inset = Math.min(r.height / 2, r.width / 2);
+    var t = Math.max(0, Math.min(1, (x - r.left - inset) / Math.max(1, r.width - 2 * inset)));
+    if (getComputedStyle(input).direction === 'rtl') t = 1 - t;
+    return min + Math.round(t * (max - min) / step) * step;
+  };
   input.addEventListener('input', function () {
     var v = parseFloat(input.value);
     out.textContent = fmt(v);
@@ -2209,7 +2243,7 @@ function brushPreview(brush, color, op) {
     var t = i / 40;
     pts.push([8 + t * 58, 12 + Math.sin(t * Math.PI * 2) * 5.5, 0.08 + 0.92 * Math.pow(Math.sin(t * Math.PI), 1.5)]);
   }
-  paintStroke(x, { brush: brush, color: color.toLowerCase() === '#ffffff' ? '#1d1d1f' : color, size: brush === 'watercolor' ? 6 : 4, op: op, ps: prefs.pressureSens / 100, sim: false, done: true, pts: pts });
+  paintStroke(x, { brush: brush, color: color.toLowerCase() === '#ffffff' ? '#1d1d1f' : color, size: brush === 'watercolor' ? 6 : 4, op: op, ps: prefs.pressureSens / 100, sim: false, linearPressure: true, done: true, pts: pts });
   return c;
 }
 
@@ -2249,7 +2283,14 @@ function buildSlotPop() {
   n.appendChild(slider('', 10, 100, 5, Math.round(s.op * 100), function (v) { return v + '%'; }, function (v) { s.op = v / 100; savePrefs(); }));
   if (s.kind === 'pen') {
     n.appendChild(h4('压感灵敏度（所有笔共用）'));
-    n.appendChild(slider('', 0, 100, 5, prefs.pressureSens, function (v) { return v + '%'; }, function (v) { prefs.pressureSens = v; savePrefs(); }));
+    n.appendChild(slider('', 0, 100, 5, prefs.pressureSens, function (v) { return v + '%'; }, function (v) {
+      prefs.pressureSens = v;
+      savePrefs();
+      INK_PEN_TYPES.forEach(function (b, i) {
+        var card = grid.children[i];
+        card.replaceChild(brushPreview(b, s.color, s.op), card.firstChild);
+      });
+    }));
   }
   n.appendChild(h4('直线'));
   n.appendChild(seg([['off', '关'], ['auto', '自动'], ['always', '始终']], s.straight, function (v) { s.straight = v; savePrefs(); refreshPop(); }));
@@ -2405,12 +2446,11 @@ function buildLayersPop() {
 function buildSettingsPop() {
   var n = el('div');
   n.style.width = '300px';
-  n.appendChild(toggleRow('数位笔输入 · Tablet input', '显示输入来源、压力范围和橡皮状态', function () {
-    return prefs.tabletDiagnostics;
+  n.appendChild(toggleRow('数位笔调试 · Tablet diagnostics', '本次书写期间显示输入来源、压力范围和橡皮状态', function () {
+    return tabletDiagnostics;
   }, function (v) {
-    prefs.tabletDiagnostics = v;
-    tabletReadout.hidden = !v;
-    tabletRange = null;
+    setTabletDiagnostics(v);
+    send({ t: 'tabletDiagnostics', enabled: v });
   }));
   n.appendChild(h4('书写背景（只在书写时显示）'));
   n.appendChild(seg([['none', '无'], ['square', '方格'], ['dot', '点阵'], ['ruled', '横线']], prefs.grid, function (v) {
@@ -2592,7 +2632,7 @@ window.ink = {
     nativeViewport = o.nativeViewport || null;
     macToolbar = !!o.macHost;
     setToolbarInsets(o.toolbarInsets);
-    tabletReadout.hidden = !prefs.tabletDiagnostics;
+    setTabletDiagnostics(o.tabletDiagnostics);
     if (o.view) {
       view.minZ = o.view.minZ || view.minZ;
       view.maxZ = o.view.maxZ || view.maxZ;

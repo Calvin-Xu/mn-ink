@@ -290,6 +290,7 @@ const harness = `<script>
     window.mnTabletSampleForEvent = function (e) {
       if (phase === 'inverted') return { pressure: 0.7, contact: true, eraser: true };
       if (phase === 'late' && e.type === 'pointermove') return { pressure: 0.7, contact: true, eraser: true };
+      if (phase === 'sparse') return e.clientX === 140 ? null : { pressure: (e.clientX - 100) / 100 + 0.0004, contact: true, eraser: false };
       if (phase === 'native') return { pressure: (e.clientX - 100) / 100, contact: true, eraser: false };
       if (phase === 'hover') return { pressure: 0, contact: false, eraser: true };
       return null;
@@ -305,7 +306,11 @@ const harness = `<script>
       });
       queue.splice(0).forEach(function (deliver) { deliver(); });
     }
-    prefs.tabletDiagnostics = true;
+    ink.init({ prefs: { tabletDiagnostics: true } }); // A saved pre-0.5.8 debug setting.
+    window.mnInkNativeStatus('captured');
+    out.quietOnOpen = getComputedStyle(tabletReadout).display === 'none' && !tabletReadout.textContent;
+    setTabletDiagnostics(true);
+    out.debugVisible = getComputedStyle(tabletReadout).display !== 'none';
     line('pen', 0, 1);
     line('pen', 5, 1);  // changed button only
     line('pen', 0, 32); // pressed-buttons mask only
@@ -315,6 +320,8 @@ const harness = `<script>
     line('pen', 0, 1); // Catalyst reports a pen with its own pressure scale
     out.catalystReadout = tabletReadout.textContent;
     line('touch', 0, 1);
+    phase = 'sparse'; // WebKit supplies a different scale between native samples
+    line('pen', 0, 1);
     phase = 'inverted';
     line('mouse', 0, 1);
     line('pen', 0, 1); // physical eraser still reports a normal tip in WebKit
@@ -324,7 +331,9 @@ const harness = `<script>
     phase = 'hover'; // stale native hover must not turn a mouse into an eraser
     line('mouse', 0, 1);
     out.afterInvert = prefs.tool;
-    prefs.tabletDiagnostics = false;
+    setTabletDiagnostics(false);
+    window.mnInkNativeStatus('captured');
+    out.quietAfterDebug = getComputedStyle(tabletReadout).display === 'none' && !tabletReadout.textContent;
     window.mnTabletSampleForEvent = lookup;
     window.mnTabletDispatchEvent = dispatch;
   });
@@ -332,7 +341,7 @@ const harness = `<script>
     var msgs = __sent.slice(out.tabletStart);
     out.tabletErases = msgs.filter(function (m) { return m.t === 'eraseEnd'; }).length;
     out.tabletStrokes = msgs.filter(function (m) { return m.t === 'stroke'; }).map(function (m) {
-      return { sim: m.sim, p: m.pts.filter(function (_, i) { return i % 3 === 2; }) };
+      return { sim: m.sim, linearPressure: m.linearPressure, p: m.pts.filter(function (_, i) { return i % 3 === 2; }) };
     });
   });
   later(60, function () {
@@ -524,6 +533,7 @@ if (shot) {
       'keyboardDock', 'cancelDock', 'rightClamped', 'rightResized', 'innerPaneDock']) {
       assert.equal(result[key], true, key);
     }
+    assert.equal(result.quietOnOpen && result.debugVisible && result.quietAfterDebug, true);
     assert.equal(result.afterInvert, 'pen1');
     assert.equal(result.tabletErases, 6);
     assert.equal(result.cancelErases, 5);
@@ -538,11 +548,12 @@ if (shot) {
     assert.match(result.tabletReadout, /Web mouse 0\.50 · native 0\.10–0\.90/);
     assert.match(result.catalystReadout, /Web pen 0\.07 · native 0\.10–0\.90/);
     assert.deepEqual(result.tabletStrokes, [
-      { sim: false, p: [0.19, 0.64, 0.99] },
-      { sim: false, p: [0.19, 0.64, 0.99] },
-      { sim: false, p: [0.19, 0.64, 0.99] },
-      { sim: false, p: [0.19, 0.64, 0.99] },
-      { sim: true, p: [0.5, 0.5, 0.5] },
+      { sim: false, linearPressure: true, p: [0.1, 0.4, 0.9] },
+      { sim: false, linearPressure: true, p: [0.1, 0.4, 0.9] },
+      { sim: false, linearPressure: true, p: [0.1, 0.4, 0.9] },
+      { sim: false, linearPressure: true, p: [0.1, 0.4, 0.9] },
+      { sim: false, linearPressure: true, p: [0.1004, 0.1004, 0.9004] },
+      { sim: true, linearPressure: false, p: [0.5, 0.5, 0.5] },
     ]);
   }
   console.log(JSON.stringify(result, null, 1));

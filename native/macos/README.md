@@ -20,7 +20,7 @@ npm run build:tablet
 2. Open the versioned `MNInk-Tablet-*.mnaddon` file from this build's `dist` folder with MarginNote. Accept the extension update and follow MarginNote's restart prompt. It updates the existing MN Ink extension in place. The original extension ID, preferences and notebook storage keys are retained.
 3. Open a study set containing a PDF or mind map and click **MN Ink · Tablet** in its toolbar. With the MN Ink drawing toolbar visible, the helper shows **Connected to MN Ink**. If it shows **Input Monitoring required**, choose **Enable Input Monitoring…** and allow **MN Ink Tablet Bridge** in System Settings. If macOS requests a relaunch, reopen the helper.
 4. In a split study set, select **PDF** to write on the document or **Mind Map (脑图)** to write on the map. The toolbar starts vertically on the right of the selected pane. Drag its dotted grip to reposition it, or click the grip to choose an edge. MN Ink remembers the position when you switch panes or reopen the toolbar.
-5. Open MN Ink's gear menu and enable **Tablet input**. Draw a light–firm–light line in one motion. When the bridge supplies samples, the readout shows **native** with the measured pressure range. Flip the pen and draw across an MN Ink stroke to see **eraser**, then flip back.
+5. To inspect pen input, open MN Ink's gear menu and enable **Tablet diagnostics**. Draw a light–firm–light line in one motion. The readout shows **native** and the measured pressure range when the bridge supplies samples. Flip the pen and draw across an MN Ink stroke to see **eraser**, then flip back. Diagnostics start hidden each time you open the drawing toolbar and stay in the selected state when you switch panes.
 
 Build the add-on and helper together. They share a random local pairing key kept under the git-ignored `dist/` directory. Rebuilding in the same checkout reuses the key. To use a different Mac, run the build there. If you replace one half of the pair, update the other half from the same build.
 
@@ -32,11 +32,15 @@ If System Settings shows the bridge enabled and the helper still reports **Input
 
 ## How it works
 
-The add-on normally gets stroke positions from its drawing view. On Mac, MarginNote sometimes receives tablet contact without delivering a pen-down event to that view. In that case MN Ink can use the helper's positions to draw. Both the study window and the drawing page check that the pen landed on the active canvas before starting the stroke.
+The add-on normally gets stroke positions from its drawing view. On Mac, MarginNote sometimes receives tablet contact without delivering a pen-down event to that view. MN Ink can use the helper's positions to draw, select its toolbar buttons, or adjust its sliders. The study window and drawing page check the target under the tip. A pen lift on the same control confirms the action. MarginNote's native bottom toolbar handles its own clicks.
 
 The helper reads tablet events using a listen-only event tap. While MarginNote has focus, it sends pressure and eraser orientation over an authenticated local WebSocket. Contact on the front MarginNote window also includes a position relative to that window and its size. Pen hover carries no position. Quit the helper from its pencil-tip menu.
 
+For a wider light-to-firm range, choose Fountain Pen and increase pressure sensitivity in its tool settings. New pressure-sensitive strokes use the pressure reported by the stylus. Earlier strokes keep their original brush response. Tilt does not affect the brushes.
+
 When WebKit reports a genuine pen pointer, MN Ink can use its pressure and standard eraser-button flags directly. Ordinary mouse input retains MN Ink's simulated brush response. Direct Apple Pencil input on iPad uses the add-on alone.
+
+The PDF and mind map share a single drawing view. Switching panes attaches that view to the selected surface. PDF strokes follow their page, and mind-map strokes can follow a card. Both use MN Ink's notebook storage. PDF strokes do not become embedded PDF annotations. To edit MarginNote's native handwriting, use **Settings → 暂时用 MN 自带笔**. To put MN Ink handwriting on an ordinary card as an image, lasso it and choose **转为卡片**.
 
 ## Verification
 

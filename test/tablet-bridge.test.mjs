@@ -11,10 +11,10 @@ const client = readFileSync(new URL('../addon/web/tablet-bridge.js', import.meta
 function fixture() {
   const origin = 1_900_000_000_000;
   let now = 0, serial = 0, peer;
-  const timers = new Map();
+  const timers = new Map(), listeners = new Map();
   const window = { addEventListener() {} };
   vm.runInNewContext(client, {
-    window, document: { hidden: false, addEventListener() {} },
+    window, Event, document: { hidden: false, addEventListener(type, callback) { listeners.set(type, callback); } },
     Date: { now: () => origin + now }, performance: { now: () => now },
     WebSocket: class { constructor() { peer = this; } send() {} },
     setTimeout(callback, delay) { timers.set(++serial, { at: now + delay, callback }); return serial; },
@@ -44,7 +44,14 @@ function fixture() {
   }
   const resets = [];
   window.mnTabletCancelContact = lifted => resets.push(lifted);
-  return { window, advance, packet, pointer, read, resets, message, reset: () => message({ reset: true }) };
+  function uiEvent(type, at, x = 150, extra = {}) {
+    let stopped = false;
+    listeners.get(type)({ type, isTrusted: true, isPrimary: true, pointerType: 'pen', detail: 1,
+      button: 0, timeStamp: at, clientX: x, clientY: 100, preventDefault() {},
+      stopImmediatePropagation() { stopped = true; }, ...extra });
+    return stopped;
+  }
+  return { window, advance, packet, pointer, read, resets, message, uiEvent, reset: () => message({ reset: true }) };
 }
 
 test('a paired helper distinguishes permission from event tap availability and supports old status packets', () => {
@@ -187,4 +194,93 @@ test('leaving the eligible window ends at the last good contact; incomplete inpu
   assert.deepEqual(b.emitted.map(([phase, id, x]) => [phase, id, x]),
     [['down', 1, 150], ['move', 1, 200], ['up', 1, 200], ['down', 2, 150], ['cancel', 2, 150]]);
   assert.deepEqual(b.requests, [1, 2]);
+});
+
+function toolbar() {
+  const b = positioned(), activations = [];
+  const tool = { click() { activations.push('tool'); } };
+  b.window.mnInkNativeControl = p => p.x >= 145 && p.x < 175 ? tool : null;
+  b.window.mnInkNativeCheck = () => 'over a control';
+  return { ...b, activations };
+}
+
+test('a native-only toolbar tap activates on lift, after both host hit tests, even when drawing is inactive', () => {
+  const b = toolbar();
+  b.sample('down', 10, 150); b.advance(31); b.approve(1);
+  b.sample('move', 40, 153); b.sample('up', 60, null);
+  assert.deepEqual(b.requests, [1, -1]);
+  assert.deepEqual(b.activations, []);
+  b.approve(-1); b.approve(-1);
+  assert.deepEqual(b.activations, ['tool']);
+  assert.deepEqual(b.emitted, []);
+});
+
+test('real toolbar gestures take precedence, including click-only delivery and a late duplicate', () => {
+  const b = toolbar();
+  b.uiEvent('pointerdown', 9); b.sample('down', 10, 150); b.sample('up', 22, null);
+  assert.equal(b.uiEvent('click', 22), false);
+  b.sample('down', 40, 151); b.uiEvent('pointerdown', 41); b.sample('up', 50, null);
+  assert.equal(b.uiEvent('click', 50), false);
+  assert.deepEqual(b.requests, []);
+
+  b.sample('down', 90, 150); b.advance(120); b.approve(3);
+  b.sample('up', 138, null); assert.equal(b.uiEvent('click', 138), false);
+  b.approve(-3);
+  assert.deepEqual(b.activations, []);
+
+  b.sample('down', 165, 150); b.sample('up', 176, null); b.advance(190); b.approve(4); b.approve(-4);
+  assert.deepEqual(b.activations, ['tool']);
+  assert.equal(b.uiEvent('click', 177, 151, { detail: 0 }), false); // keyboard or assistive action
+  assert.equal(b.uiEvent('click', 177, 151), true); // WebKit catch-up
+  b.uiEvent('pointerdown', 196);
+  assert.equal(b.uiEvent('click', 202), false); // distinct real click in the same spot
+});
+
+test('a drag returning to its origin, lost position, inversion, long press or host occlusion cannot activate a button', () => {
+  const b = toolbar();
+  b.sample('down', 10, 150); b.sample('move', 13, 162); b.sample('move', 17, 150); b.sample('up', 24, null);
+  b.sample('down', 40, 150); b.sample('move', 45, null); b.sample('up', 50, null);
+  b.sample('down', 70, 150, 0.5, true); b.sample('up', 78, null, 0, true);
+  assert.deepEqual(b.requests, []);
+  b.sample('down', 90, 150); b.advance(112); b.approve(4); b.sample('up', 900, null);
+  b.sample('down', 920, 150); b.sample('up', 935, null); b.advance(950); b.approve(5, false);
+  b.sample('down', 970, 150); b.sample('up', 985, null); b.advance(1000); b.approve(6); b.approve(-6, false);
+  b.sample('down', 1020, 150); b.sample('up', 1025, null); b.advance(1042); b.approve(7);
+  b.window.mnInkNativeControl = () => null;
+  b.approve(-7);
+  assert.deepEqual(b.requests, [4, 5, 6, -6, 7, -7]);
+  assert.deepEqual(b.activations, []);
+  assert.deepEqual(b.emitted, []);
+});
+
+test('a native range drag previews the track, rolls back on occlusion or handoff, and commits once at lift', () => {
+  const b = positioned(), events = [];
+  const range = { type: 'range', value: '0', mnInkValueAt: x => Math.round(x - 120),
+    mnInkPreview(value) { this.value = String(value); },
+    dispatchEvent(e) { events.push([e.type, this.value]); } };
+  b.window.mnInkNativeControl = p => p.x >= 120 && p.x <= 220 ? range : null;
+  b.window.mnInkNativeCheck = () => 'over a control';
+
+  b.sample('down', 10, 130); b.advance(33); b.approve(1); b.sample('move', 180, 150);
+  assert.equal(range.value, '30');
+  b.sample('move', 780, 210); b.sample('up', 800, null);
+  assert.deepEqual(events, []);
+  b.approve(-1); b.approve(-1);
+  assert.equal(range.value, '90');
+  assert.deepEqual(events, [['input', '90'], ['change', '90']]);
+  assert.equal(b.uiEvent('pointerdown', 10, 130), true); // delayed physical press after commit
+  assert.equal(b.uiEvent('pointerdown', 802, 130), false); // new independent gesture
+
+  b.sample('down', 880, 165); b.advance(910); b.approve(2);
+  b.sample('move', 920, 170); b.sample('up', 930, null); b.approve(-2, false);
+  assert.equal(range.value, '90');
+  b.sample('down', 990, 160); b.advance(1020); b.approve(3);
+  b.sample('move', 1024, 130); b.sample('move', 1038, 250);
+  assert.equal(range.value, '90');
+  b.sample('down', 1080, 138); b.advance(1110); b.approve(4);
+  assert.equal(range.value, '18');
+  assert.equal(b.uiEvent('pointerdown', 1081, 138), false); // WebKit takes over
+  assert.equal(range.value, '90');
+  b.sample('up', 1130, null);
+  assert.equal(events.length, 2);
 });

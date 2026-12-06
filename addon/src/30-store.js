@@ -61,6 +61,7 @@ function inkCleanStroke(s) {
   var o = { id: s.id, tool: s.tool, color: s.color, w: s.w, k: s.k, pts: s.pts };
   if (s.b) o.b = s.b;
   if (s.ps != null) o.ps = s.ps;
+  if (s.linearPressure) o.linearPressure = true;
   if (s.sim) o.sim = true;
   if (s.shape) o.shape = true;
   if (s.closed) o.closed = true;
