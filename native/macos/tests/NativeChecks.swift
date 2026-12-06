@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit.hidsystem
 
 // Build with TabletInput.swift and BridgeServer.swift. Runs without a physical tablet or Input Monitoring.
 @main struct NativeChecks {
@@ -24,17 +25,20 @@ import Foundation
             event.type = type
             return event
         }
-        func flip(_ id: Int64, _ entering: Bool) -> TabletUpdate? {
+        func flip(_ id: Int64, _ entering: Bool, capabilities: Int64 = 0) -> TabletUpdate? {
             let cg = event(.tabletProximity)
             cg.setIntegerValueField(.tabletProximityEventDeviceID, value: id)
             cg.setIntegerValueField(.tabletProximityEventEnterProximity, value: entering ? 1 : 0)
             cg.setIntegerValueField(.tabletProximityEventPointerType, value: Int64(NSEvent.PointingDeviceType.eraser.rawValue))
+            cg.setIntegerValueField(.tabletProximityEventCapabilityMask, value: capabilities)
             return input.read(NSEvent(cgEvent: cg)!)
         }
-        func point(_ id: Int64, _ p: Double) -> TabletUpdate? {
+        func point(_ id: Int64, _ p: Double, tiltX: Double = 0, tiltY: Double = 0) -> TabletUpdate? {
             let cg = event(.tabletPointer)
             cg.setIntegerValueField(.tabletEventDeviceID, value: id)
             cg.setDoubleValueField(.tabletEventPointPressure, value: p)
+            cg.setDoubleValueField(.tabletEventTiltX, value: tiltX)
+            cg.setDoubleValueField(.tabletEventTiltY, value: tiltY)
             cg.setIntegerValueField(.tabletEventPointButtons, value: p > 0 ? 1 : 0)
             return input.read(NSEvent(cgEvent: cg)!)
         }
@@ -56,6 +60,27 @@ import Foundation
         _ = flip(42, true)
         input.clear()
         expect(point(42, 0.3), eraser: false, phase: "down", pressure: 0.3)
+
+        func expectAngle(_ update: TabletUpdate?, _ x: Double?, _ y: Double?) {
+            guard case .sample(let point) = update else { fatalError("Missing tilt sample") }
+            if let x, let y, let ax = point.tiltX, let ay = point.tiltY {
+                check(abs(ax - x) < 0.01 && abs(ay - y) < 0.01, "Projected axes changed sign or units")
+            } else {
+                check(point.tiltX == nil && point.tiltY == nil && x == nil && y == nil, "Tilt availability mismatch")
+            }
+        }
+        expectAngle(point(9, 0.3), nil, nil)
+        _ = flip(42, true, capabilities: Int64(NX_TABLET_CAPABILITY_TILTXMASK | NX_TABLET_CAPABILITY_TILTYMASK))
+        expectAngle(point(42, 0.5), 0, 0)
+        expectAngle(point(42, 0.9, tiltX: 0.5, tiltY: -0.25), 45, -22.5)
+        expectAngle(point(42, 0), nil, nil)
+        _ = flip(42, false)
+        expectAngle(point(42, 0.1), nil, nil)
+        // Focus changed while this pen was already in proximity.
+        expectAngle(point(9, 0.3, tiltX: -0.25, tiltY: 0.5), -22.5, 45)
+        expectAngle(point(9, 0.3), 0, 0)
+        input.clear()
+        expectAngle(point(9, 0.3), nil, nil)
     }
 
     static func checkContactPositions() {
@@ -148,10 +173,13 @@ import Foundation
         check(obj["pressure"] as? Double == 0.3125 && obj["eraser"] as? Bool == true, "Sample mismatch")
         var located = sample
         located.pos = PenWindowPosition(u: 0.2, v: 0.8, w: 900, h: 600)
+        located.tiltX = 0
+        located.tiltY = -37.5
         server.publish(.sample(located))
         let positioned = try await json(paired)
         let position = positioned["pos"] as? [String: Double]
         check(position == ["u": 0.2, "v": 0.8, "w": 900, "h": 600], "Unexpected positional payload")
+        check(positioned["tiltX"] as? Double == 0 && positioned["tiltY"] as? Double == -37.5, "Tilt lost in transport")
         server.publish(.reset)
         let reset = try await json(paired)
         check(reset["reset"] as? Bool == true, "Failed reset")
@@ -161,7 +189,7 @@ import Foundation
             fatalError("Unpaired socket received data")
         } catch { /* Expected close, without telemetry. */ }
         paired.cancel(with: .normalClosure, reason: nil)
-        print("PASS: native pressure, eraser identity, mouse reset, WebSocket pairing and isolation")
+        print("PASS: native pressure, tilt axes, eraser identity, mouse reset, WebSocket pairing and isolation")
     }
 
     static func main() throws {

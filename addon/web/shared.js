@@ -70,6 +70,83 @@ function inkDist(a, b) {
   return Math.hypot(a[0] - b[0], a[1] - b[1]);
 }
 
+function inkTiltBrush(brush) {
+  return brush === 'fountain' || brush === 'brush' || brush === 'pencil';
+}
+
+function inkTiltSlope(degrees) {
+  return Math.tan(Math.max(-89.9, Math.min(89.9, degrees)) * Math.PI / 180);
+}
+
+function inkNibEllipse(xAngle, yAngle, strength) {
+  var tx = inkTiltSlope(xAngle), ty = inkTiltSlope(yAngle), slope2 = tx * tx + ty * ty;
+  var lean = strength * slope2 / (1 + slope2);
+  var major = 1 + 1.8 * lean, minor = 1 - 0.18 * lean;
+  var f = slope2 ? (major * major - minor * minor) / slope2 : 0;
+  return { xx: minor * minor + f * tx * tx, xy: f * tx * ty, yy: minor * minor + f * ty * ty };
+}
+
+// Sweep an elliptical nib along the smoothed centerline. For an outward normal
+// n the contact point on an ellipse is Qn / sqrt(n·Qn), where Q contains its
+// squared axis lengths. This keeps diagonal strokes and round end caps tangent
+// to the same nib as its angle, direction and pressure change along a stroke.
+function inkFreehandOutline(points, options, tilt, strength) {
+  if (!points.length || !tilt || !tilt.length || !(strength > 0)) return INK_FREEHAND.getStroke(points, options);
+  var path = [], length = 0, smooth = 0.15 + (1 - options.streamline) * 0.85;
+  for (var i = 0; i < points.length; i++) {
+    var p = points[i], previous = path[path.length - 1];
+    var x = p[0], y = p[1];
+    if (previous && !(options.last && i === points.length - 1)) {
+      x = previous.x + (x - previous.x) * smooth;
+      y = previous.y + (y - previous.y) * smooth;
+    }
+    if (previous) {
+      var dx = x - previous.x, dy = y - previous.y;
+      if (dx === 0 && dy === 0) continue;
+      length += Math.hypot(dx, dy);
+      previous.direction = Math.atan2(dy, dx);
+    }
+    // Predicted positions beyond the last real tilt sample use its angle.
+    var j = Math.min(2 * i, tilt.length - 2);
+    var nib = inkNibEllipse(tilt[j], tilt[j + 1], strength);
+    nib.x = x; nib.y = y; nib.length = length;
+    nib.radius = options.size * (0.5 + options.thinning * (p[2] - 0.5));
+    path.push(nib);
+  }
+  function arc(out, nib, start, sweep, radius) {
+    var steps = Math.ceil(Math.abs(sweep) / (Math.PI / 12));
+    for (var j = 0; j <= steps; j++) {
+      var a = start + (steps ? sweep * j / steps : 0), nx = Math.cos(a), ny = Math.sin(a);
+      var qx = nib.xx * nx + nib.xy * ny, qy = nib.xy * nx + nib.yy * ny;
+      var k = radius / Math.sqrt(nx * qx + ny * qy);
+      out.push([nib.x + qx * k, nib.y + qy * k]);
+    }
+  }
+  var left = [], right = [];
+  if (path.length === 1) {
+    arc(left, path[0], 0, 2 * Math.PI, path[0].radius);
+    return left;
+  }
+  path.forEach(function (nib, i) {
+    var incoming = i ? path[i - 1].direction : nib.direction;
+    var turn = i === path.length - 1 ? 0 : nib.direction - incoming;
+    if (turn > Math.PI) turn -= 2 * Math.PI;
+    if (turn < -Math.PI) turn += 2 * Math.PI;
+    var radius = nib.radius, halfTurn = Math.PI / 2;
+    if (path.length > 2 && options.start.taper) radius *= Math.min(1, nib.length / options.start.taper);
+    if (path.length > 2 && options.end.taper) radius *= Math.min(1, (length - nib.length) / options.end.taper);
+    arc(left, nib, incoming + halfTurn, turn, radius);
+    arc(right, nib, incoming - halfTurn, turn, radius);
+    if (i === path.length - 1) arc(left, nib, incoming + halfTurn, -Math.PI, radius);
+    if (i === 0) {
+      var cap = [];
+      arc(cap, nib, incoming - halfTurn, -Math.PI, radius);
+      right = cap.reverse().concat(right);
+    }
+  });
+  return left.concat(right.reverse());
+}
+
 function inkDistToSegment(p, a, b) {
   var dx = b[0] - a[0], dy = b[1] - a[1];
   var len2 = dx * dx + dy * dy;

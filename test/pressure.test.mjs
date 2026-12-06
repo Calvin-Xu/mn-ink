@@ -62,3 +62,47 @@ test('saved fountain strokes without a pressure model keep their original widths
     assert.ok(Math.abs(width(ctx.inkStrokeOutline(saved)) - expected) < 0.0001);
   }
 });
+
+test('nib azimuth changes stroke width at constant pressure, including within one stroke', () => {
+  const points = line(0.5);
+  const opts = ctx.inkFreehandOptions('fountain', 4, false, true, 1, true);
+  const tilted = (axis, amount) => ctx.inkFreehandOutline(points, opts, points.flatMap(axis), amount);
+  const broad = width(tilted(() => [0, 60], 0.7));
+  const narrow = width(tilted(() => [60, 0], 0.7));
+  assert.ok(broad > 7 && narrow < 4);
+  assert.ok(width(tilted(p => p[0] > 70 ? [0, 60] : [60, 0], 0.7)) > 7);
+  assert.equal(width(tilted(() => [0, 60], 0)), width(getStroke(points, opts)));
+  const dot = ctx.inkBBox(ctx.inkFreehandOutline([[0, 0, 0.5]], opts, [60, 0], 0.7));
+  assert.ok(dot.x1 - dot.x0 > 2 * (dot.y1 - dot.y0));
+});
+
+test('tilt geometry survives storage, copying, rotating and reflecting a lasso selection', () => {
+  const points = line(0.5), tilt = points.flatMap(() => [60, 0]);
+  const original = { tool: 'pen', b: 'fountain', ps: 1, linearPressure: true, w: 4, k: 2,
+    pts: points.flat(), tilt, tiltStrength: 0.7 };
+  const copy = ctx.inkCopyStroke(JSON.parse(JSON.stringify(ctx.inkCleanStroke(original))));
+  const live = ctx.inkFreehandOutline(points.map(p => [2 * p[0], 2 * p[1], p[2]]),
+    ctx.inkFreehandOptions('fountain', 8, false, true, 1, true), tilt, 0.7);
+  assert.equal(JSON.stringify(ctx.inkStrokeOutline(copy)), JSON.stringify(live.map(p => [p[0] / 2, p[1] / 2])));
+  ctx.inkTransformTilt(copy, { rot: Math.PI / 2 });
+  assert.ok(Math.abs(copy.tilt[0]) < 1e-8 && Math.abs(copy.tilt[1] - 60) < 1e-8);
+  ctx.inkTransformTilt(copy, { sx: 1, sy: -1 });
+  assert.ok(Math.abs(copy.tilt[1] + 60) < 1e-8);
+  assert.deepEqual(original.tilt.slice(0, 2), [60, 0]);
+});
+
+test('partial erase interpolates each surviving piece’s own angles', () => {
+  const points = [[0, 0, 0.5], [30, 0, 0.5], [60, 0, 0.5]];
+  const s = { tool: 'pen', b: 'fountain', w: 2, k: 1, tiltStrength: 0.7,
+    pts: points.flat(), tilt: [0, 60, 30, 30, 60, 0] };
+  let id = 0; ctx.inkNewId = () => String(++id);
+  const pieces = ctx.inkSplitStroke(s, { x: 0, y: 0, s: 1 }, [[30, -2], [30, 2]], 3, { kind: 'map' });
+  assert.equal(pieces.length, 2);
+  for (const piece of pieces) {
+    assert.equal(piece.tilt.length, 2 * piece.pts.length / 3);
+    for (let i = 0; i < piece.tilt.length / 2; i++) {
+      assert.ok(Math.abs(piece.tilt[i * 2] - piece.pts[i * 3]) < 0.02);
+      assert.ok(Math.abs(piece.tilt[i * 2 + 1] + piece.pts[i * 3] - 60) < 0.02);
+    }
+  }
+});

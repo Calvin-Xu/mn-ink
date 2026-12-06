@@ -291,7 +291,8 @@ const harness = `<script>
       if (phase === 'inverted') return { pressure: 0.7, contact: true, eraser: true };
       if (phase === 'late' && e.type === 'pointermove') return { pressure: 0.7, contact: true, eraser: true };
       if (phase === 'sparse') return e.clientX === 140 ? null : { pressure: (e.clientX - 100) / 100 + 0.0004, contact: true, eraser: false };
-      if (phase === 'native') return { pressure: (e.clientX - 100) / 100, contact: true, eraser: false };
+      if (phase === 'native') return { pressure: (e.clientX - 100) / 100, tiltX: e.clientX === 140 ? 45 : 0,
+        tiltY: 0, contact: true, eraser: false };
       if (phase === 'hover') return { pressure: 0, contact: false, eraser: true };
       return null;
     };
@@ -460,6 +461,33 @@ const harness = `<script>
   });
   later(70, function () {
     out.popupStrokes = __sent.slice(out.popupStrokeStart).filter(function (m) { return m.t === 'stroke'; }).length;
+    ink.pairedPanes(true);
+    var selected = activeSlot(), savedMap = selected.sizeMap, savedDoc = selected.sizeDoc;
+    var initial = bar.getBoundingClientRect();
+    selected.sizeMap = 2.2; selected.sizeDoc = 1.2;
+    ink.toolbarContext({ surface: 'doc', selected: false, canUndo: true, canRedo: false });
+    tapEl(bar.querySelectorAll('.size')[2]);
+    out.fixedSizes = selected.sizeMap === 2.2 && selected.sizeDoc === SIZE_PRESETS.pen[2];
+    setTool('lasso');
+    ink.toolbarContext({ surface: 'doc', selected: true, canUndo: true, canRedo: false });
+    out.remoteRecolorStart = __sent.length;
+    tapEl(bar.querySelector('.sw'));
+    var final = bar.getBoundingClientRect();
+    out.fixedPosition = initial.x === final.x && initial.y === final.y && !bar.hidden;
+    selected.sizeMap = savedMap; selected.sizeDoc = savedDoc;
+    setTool('pen1');
+    ink.toolbarContext({ surface: 'map', selected: false, canUndo: true, canRedo: false });
+  });
+  later(70, function () {
+    out.remoteRecolor = __sent.slice(out.remoteRecolorStart).some(function (m) { return m.t === 'recolor' && m.surface === 'doc'; });
+    out.seamStart = __sent.length;
+    ink.pairedPanes(true);
+    stroke([[W - 40, 310], [W - 20, 311], [W + 8, 310], [W - 4, 310]]);
+    ink.pairedPanes(false);
+  });
+  later(70, function () {
+    out.seam = __sent.slice(out.seamStart).filter(function (m) { return m.t === 'stroke'; })
+      .map(function (m) { return m.pts.filter(function (_, i) { return i % 3 === 0; }).map(function (x) { return W - x; }); });
     realTransport = transport;
     retryBatches = [];
     transport = function (url) {
@@ -478,7 +506,7 @@ const harness = `<script>
     out.heldSwitchStart = __sent.length;
     stroke([[600, 600], [600.5, 600.5]], 'pen');
     out.heldBeforeSwitch = !!heldTap;
-    send({ t: 'surface', kind: 'doc' });
+    ink.drain();
   });
   later(30, function () {
     out.heldSwitch = __sent.slice(out.heldSwitchStart).map(function (m) { return m.t; });
@@ -541,11 +569,15 @@ if (shot) {
     assert.deepEqual(result.liftPaths, [[100, 120, 130], [160, 182]]);
     assert.deepEqual(result.capturePaths, [[30, 55], [30, 55]]);
     assert.equal(result.popupStrokes, 2);
+    for (const name of ['fixedSizes', 'fixedPosition', 'remoteRecolor']) assert.equal(result[name], true, name);
+    assert.deepEqual(result.seam, [[40, 20]]);
     assert.equal(result.retryStable, true);
     assert.equal(result.heldBeforeSwitch, true);
-    assert.deepEqual(result.heldSwitch, ['stroke', 'surface']);
+    assert.deepEqual(result.heldSwitch, ['stroke', 'drained']);
+    assert.equal(result.surfaceSwitch, false);
     assert.deepEqual(result.cancelStrokes, [true]);
     assert.match(result.tabletReadout, /Web mouse 0\.50 · native 0\.10–0\.90/);
+    assert.match(result.tabletReadout, /tilt 0° from upright \(peak 45°\)/);
     assert.match(result.catalystReadout, /Web pen 0\.07 · native 0\.10–0\.90/);
     assert.deepEqual(result.tabletStrokes, [
       { sim: false, linearPressure: true, p: [0.1, 0.4, 0.9] },

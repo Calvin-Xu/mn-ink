@@ -120,9 +120,9 @@ function inkInputView(ui) {
 
 function inkSurfView(ctx) {
   var input = ctx.host;
-  if (typeof INK_UI !== 'undefined' && INK_UI && INK_UI.surface === ctx.kind) {
-    input = inkInputView(INK_UI) || INK_UI.web;
-  }
+  var ui = typeof INK_PANES !== 'undefined' && INK_PANES[ctx.kind];
+  if (!ui && typeof INK_UI !== 'undefined' && INK_UI && INK_UI.surface === ctx.kind) ui = INK_UI;
+  if (ui) input = inkInputView(ui) || ui.web;
   if (input && ctx.canvas.convertRectToView) {
     var r = ctx.canvas.convertRectToView({ x: 0, y: 0, width: 100, height: 100 }, input);
     if (r && isFinite(r.x) && isFinite(r.y) && r.width > 0 && r.height > 0) {
@@ -180,7 +180,7 @@ function inkOnSurface(s, ctx) {
 function inkStrokeOutline(s) {
   var k = s.k || 1;
   var pts = inkTriples(s.pts).map(function (p) { return [p[0] * k, p[1] * k, p[2]]; });
-  var outline = INK_FREEHAND.getStroke(pts, inkFreehandOptions(inkBrushOf(s.tool, s.b), s.w * k, s.sim, true, s.ps, s.linearPressure));
+  var outline = inkFreehandOutline(pts, inkFreehandOptions(inkBrushOf(s.tool, s.b), s.w * k, s.sim, true, s.ps, s.linearPressure), s.tilt, s.tiltStrength);
   return outline.map(function (p) { return [p[0] / k, p[1] / k]; });
 }
 
@@ -249,6 +249,7 @@ function inkMakeLayer(s, sc) {
 // Local bounding box of a stroke (group units), padded by the brush.
 function inkStrokeBox(s) {
   if (s._box) return s._box;
+  if (s.tilt) { s._box = inkBBox(inkStrokeOutline(s)); return s._box; }
   var b = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
   for (var i = 0; i + 2 < s.pts.length; i += 3) {
     var x = s.pts[i], y = s.pts[i + 1];

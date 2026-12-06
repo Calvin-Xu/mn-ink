@@ -422,6 +422,13 @@
       if (!Number.isFinite(data.t) || Math.abs(Date.now() - data.t) > 1500 ||
           typeof data.contact !== 'boolean' || typeof data.eraser !== 'boolean' ||
           !Number.isFinite(data.pressure) || data.pressure < 0 || data.pressure > 1) return;
+      if (!Number.isFinite(data.tiltX) || Math.abs(data.tiltX) > 90 ||
+          !Number.isFinite(data.tiltY) || Math.abs(data.tiltY) > 90) {
+        // Older helpers send pressure only. A missing or malformed angle
+        // must not turn an otherwise valid sample into a vertical pen.
+        delete data.tiltX;
+        delete data.tiltY;
+      }
       if (data.phase === 'down') sequence++;
       data.sequence = sequence;
       packetCount++;

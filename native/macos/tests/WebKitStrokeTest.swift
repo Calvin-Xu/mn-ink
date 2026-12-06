@@ -1,6 +1,7 @@
 // Run from the repository root. No global input events, notebooks or installed helpers are used.
 // swiftc -O native/macos/{TabletInput,BridgeServer}.swift native/macos/tests/WebKitStrokeTest.swift -o /tmp/mn-ink-webkit-test && /tmp/mn-ink-webkit-test
 import AppKit
+import IOKit.hidsystem
 import WebKit
 import ObjectiveC
 
@@ -27,12 +28,15 @@ private func wait(until condition: () -> Bool, for description: String) throws {
 
 // The real add-on receives mnink:// batches and acknowledges each sequence number.
 private final class TestHost: NSObject, WKNavigationDelegate {
+    let surface: String
     var messages: [[String: Any]] = []
     var error: Error?
     let windowSize = CGSize(width: 1240, height: 830)
     var viewport = CGRect(x: 32, y: 74, width: 800, height: 600)
     let nativeControl = CGRect(x: 87, y: 140, width: 68, height: 68) // in viewport coordinates
     var deniedNativeHits = 0
+
+    init(surface: String = "doc") { self.surface = surface }
 
     var viewportJS: String {
         "{x:\(viewport.minX),y:\(viewport.minY),width:\(viewport.width),height:\(viewport.height),winWidth:\(windowSize.width),winHeight:\(windowSize.height)}"
@@ -56,7 +60,7 @@ private final class TestHost: NSObject, WKNavigationDelegate {
             var commands = ["ink.ack(\(sequence))"]
             for item in items {
                 if item["t"] as? String == "ready" {
-                    commands.append("ink.init({surface:'doc',surfaces:{map:true,doc:true},macHost:true,storage:'notebook',nativeViewport:\(viewportJS),view:{ox:0,oy:0,z:1}})")
+                    commands.append("ink.init({surface:'\(surface)',surfaces:{map:true,doc:true},pairedPanes:true,showToolbar:\(surface == "doc"),macHost:true,storage:'notebook',nativeViewport:\(viewportJS),view:{ox:0,oy:0,z:1}})")
                 } else if item["t"] as? String == "nativeHit" {
                     guard let id = item["id"], let u = item["u"] as? Double, let v = item["v"] as? Double,
                           let w = item["w"] as? Double, let h = item["h"] as? Double else {
@@ -165,12 +169,16 @@ private enum WebKitStrokeTest {
             cg.setIntegerValueField(.tabletEventDeviceID, value: 11)
             cg.setIntegerValueField(.tabletEventPointButtons, value: type == .leftMouseUp ? 0 : 1)
             cg.setDoubleValueField(.tabletEventPointPressure, value: pressure)
+            cg.setDoubleValueField(.tabletEventTiltX, value: 0.5)
+            cg.setDoubleValueField(.tabletEventTiltY, value: -0.25)
             guard let event = NSEvent(cgEvent: cg), case .sample(var sample) = input.read(event) else {
                 throw Failure("Could not read native event")
             }
-            sample.pos = .init(u: (CGFloat(x) + host.viewport.minX) / host.windowSize.width,
-                               v: (CGFloat(y) + host.viewport.minY) / host.windowSize.height,
-                               w: host.windowSize.width, h: host.windowSize.height)
+            if sample.contact {
+                sample.pos = .init(u: (CGFloat(x) + host.viewport.minX) / host.windowSize.width,
+                                   v: (CGFloat(y) + host.viewport.minY) / host.windowSize.height,
+                                   w: host.windowSize.width, h: host.windowSize.height)
+            }
             server.publish(.sample(sample))
             if deliverDOM {
                 guard let hit = web.hitTest(position) else { throw Failure("Could not hit drawing view") }
@@ -188,6 +196,8 @@ private enum WebKitStrokeTest {
             cg.type = .tabletProximity
             cg.setIntegerValueField(.tabletProximityEventDeviceID, value: 11)
             cg.setIntegerValueField(.tabletProximityEventPointerType, value: Int64(device.rawValue))
+            cg.setIntegerValueField(.tabletProximityEventCapabilityMask,
+                                    value: Int64(NX_TABLET_CAPABILITY_TILTXMASK | NX_TABLET_CAPABILITY_TILTYMASK))
             cg.setIntegerValueField(.tabletProximityEventEnterProximity, value: entering ? 1 : 0)
             guard let event = NSEvent(cgEvent: cg) else { throw Failure("Could not read proximity event") }
             if let update = input.read(event) { server.publish(update) }
@@ -241,7 +251,7 @@ private enum WebKitStrokeTest {
         guard let track = try evaluate("""
             (() => { const tool = bar.querySelector('[data-key="' + prefs.tool + '"]');
                 togglePopover('slot', tool);
-                const slider = Array.from(popover.node.querySelectorAll('input[type=range]')).at(-1);
+                const slider = popover.node.querySelector('[aria-label="Pressure sensitivity"]');
                 slider.scrollIntoView({block:'center'});
                 const r = slider.getBoundingClientRect(), y = Math.round(r.y + r.height / 2);
                 return [Math.ceil(r.left + r.width * .3), Math.floor(r.right - 2), y]; })()
@@ -293,8 +303,58 @@ private enum WebKitStrokeTest {
                 throw Failure("Pressure ramp was lost: \(pressures)")
             }
             print("Native pressure preserved in stroke:", pressures)
+            guard let angles = item["tilt"] as? [Double], angles.count == 2 * pressures.count,
+                  let strength = item["tiltStrength"] as? Double, strength > 0,
+                  stride(from: 0, to: angles.count, by: 2).allSatisfy({ abs(angles[$0] - 45) < 1 && abs(angles[$0 + 1] + 22.5) < 1 }) else {
+                throw Failure("Tablet angles were lost between AppKit and the saved Fountain Pen stroke")
+            }
         }
         if let error = host.error { throw error }
+        // Both pages receive every authenticated tablet packet. Switching panes
+        // must take zero preliminary taps and each tip-down has exactly one owner.
+        try proximity(.eraser, entering: false)
+        try proximity(.pen, entering: true)
+        host.viewport.origin = CGPoint(x: 0, y: 115)
+        _ = try evaluate("ink.nativeViewport(\(host.viewportJS)); true", in: web)
+        let mapHost = TestHost(surface: "map")
+        mapHost.viewport = CGRect(x: host.viewport.maxX, y: host.viewport.minY, width: 440, height: 600)
+        let mapWindow = NSPanel(contentRect: NSRect(x: -4800, y: -4000, width: 440, height: 600),
+                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let mapWeb = WKWebView(frame: NSRect(origin: .zero, size: mapHost.viewport.size), configuration: configuration)
+        mapWeb.navigationDelegate = mapHost
+        mapWindow.contentView = mapWeb
+        mapWeb.loadHTMLString(html, baseURL: nil)
+        mapWindow.orderBack(nil)
+        defer { mapWindow.orderOut(nil) }
+        try wait(until: { (try? evaluate("window.mnTabletBridgeState?.() === 'connected' && surface === 'map' && nativeViewport?.width === 440", in: mapWeb)) as? Bool == true },
+                 for: "paired mind map alongside the paired PDF")
+        _ = try evaluate("ink.toolbarVisible(false); true", in: web)
+        _ = try evaluate("ink.toolbarVisible(true); true", in: mapWeb)
+        let mapInk = { mapHost.messages.filter { $0["t"] as? String == "stroke" } }
+        let pdfCount = ink().count
+        try stroke(x: 1000, y: 320, deliverDOM: false)
+        try wait(until: { mapInk().count == 1 }, for: "first stroke on the mind map")
+        try stroke(x: 250, y: 320, deliverDOM: false)
+        try wait(until: { ink().count == pdfCount + 1 }, for: "next stroke on the PDF")
+        try send(.leftMouseDown, x: 705, y: 425, pressure: 0.3, deliverDOM: false)
+        try send(.leftMouseDragged, x: 740, y: 420, pressure: 0.6, deliverDOM: false)
+        try send(.leftMouseDragged, x: 830, y: 415, pressure: 0.6, deliverDOM: false)
+        try send(.leftMouseUp, x: 835, y: 415, pressure: 0, deliverDOM: false)
+        try wait(until: { ink().count == pdfCount + 2 }, for: "stroke ending at the pane boundary")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+        guard mapInk().count == 1, ink().count == pdfCount + 2,
+              let mapPoints = mapInk().first?["pts"] as? [Double], mapPoints.count >= 9,
+              abs(mapPoints[0] - 200) < 1, abs(mapPoints[1] - 320) < 1,
+              let pdfPoints = ink().last?["pts"] as? [Double], pdfPoints.count >= 6,
+              abs(pdfPoints[0] - 705) < 1, pdfPoints[pdfPoints.count - 3] <= 800 else {
+            throw Failure("First contact or local coordinates changed across the PDF/map boundary")
+        }
+        if let error = mapHost.error ?? host.error { throw error }
+        guard try evaluate("bar.hidden", in: web) as? Bool == true,
+              try evaluate("bar.hidden", in: mapWeb) as? Bool == false else {
+            throw Failure("Writing changed the shared toolbar's pane")
+        }
+        print("PASS: both paired drawing pages preserve the first contact, stroke ownership and fixed toolbar")
         print("PASS: paired WKWebView with DOM + native input, native-only pen and eraser, and protected toolbar and host controls")
     }
 }

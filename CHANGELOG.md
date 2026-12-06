@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.10 — 2026-12-06 · macOS tablet fork
+
+- One shared toolbar stays in the right-hand pane while you write in either pane. When only one pane is visible, it hosts the toolbar.
+- Tablet diagnostics show the current tilt from upright and the peak angle reached during the stroke.
+
+## v0.5.9 — 2026-12-06 · macOS tablet fork
+
+- Write directly on either visible pane. Each stroke belongs to the PDF page or mind map where the tip went down. One toolbar serves both panes.
+- Fountain Pen, Pencil and Brush can use the stylus tilt and its direction to shape the nib. Adjust **Tilt response** in the tool settings, or set it to zero for a round nib. Stored strokes retain the angles used to draw them.
+
 ## v0.5.8 — 2026-12-06 · macOS tablet fork
 
 - Fountain Pen now responds across a wider pressure range, including at firm pressure. The sensitivity slider previews the brush response. Existing strokes keep their original appearance in this version.

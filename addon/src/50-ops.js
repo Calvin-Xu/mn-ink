@@ -46,6 +46,7 @@ function inkRound(n) {
 function inkCopyStroke(s) {
   return {
     id: s.id, tool: s.tool, b: s.b, color: s.color, w: s.w, k: s.k, ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, shape: s.shape,
+    tilt: s.tilt ? s.tilt.slice() : undefined, tiltStrength: s.tiltStrength,
     closed: s.closed, dash: s.dash, fill: s.fill, op: s.op, l: s.l, a: s.a, pts: s.pts ? s.pts.slice() : []
   };
 }
@@ -132,9 +133,13 @@ function inkCommitStroke(views, m) {
   }
   if (pts.length < 3) return null;
   var tool = m.tool === 'marker' ? 'marker' : 'pen';
+  var hasTilt = !m.shape && inkTiltBrush(m.b) && m.tiltStrength > 0 && m.tiltStrength <= 1 &&
+    Array.isArray(m.tilt) && m.tilt.length === pts.length / 3 * 2 &&
+    m.tilt.every(function (v) { return Number.isFinite(v) && Math.abs(v) <= 90; });
   var s = inkMakeStroke({
     id: inkNewId(), tool: tool, b: inkBrushOf(tool, m.b), color: String(m.color || '#1d1d1f'), w: m.size / v.z,
     ps: m.ps == null ? null : m.ps, sim: !!m.sim, linearPressure: m.linearPressure === true, shape: !!m.shape, closed: !!m.closed, dash: !!m.dash,
+    tilt: hasTilt ? m.tilt : undefined, tiltStrength: hasTilt ? m.tiltStrength : undefined,
     op: m.op == null || m.op >= 1 ? null : m.op, l: inkActiveLayer()
   }, pts, ctx, v, inkBindTarget(views));
   if (!s) return null;
@@ -158,7 +163,11 @@ function inkSegDist(p, q, a, b) {
 
 // Absolute [x, y, p] points of a stroke; shapes become their (closed) polyline.
 function inkAbsPoints(s, o) {
-  var pts = inkTriples(s.pts).map(function (p) { return [p[0] * o.s + o.x, p[1] * o.s + o.y, p[2]]; });
+  var pts = inkTriples(s.pts).map(function (p, i) {
+    var q = [p[0] * o.s + o.x, p[1] * o.s + o.y, p[2]];
+    if (s.tilt) q.push(s.tilt[i * 2], s.tilt[i * 2 + 1]);
+    return q;
+  });
   if (s.shape && s.closed && pts.length > 1) {
     var f = pts[0], l = pts[pts.length - 1];
     if (f[0] !== l[0] || f[1] !== l[1]) pts.push([f[0], f[1], f[2]]);
@@ -174,7 +183,7 @@ function inkDensify(pts, gap) {
     var n = Math.min(400, Math.floor(inkDist(a, b) / gap));
     for (var k = 1; k <= n; k++) {
       var t = k / (n + 1);
-      out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
+      out.push(a.map(function (value, axis) { return value + (b[axis] - value) * t; }));
     }
     out.push(b);
   }
@@ -183,6 +192,12 @@ function inkDensify(pts, gap) {
 
 function inkAbsWidth(s, o) {
   return (s.shape ? inkShapeWidth(inkBrushOf(s.tool, s.b), s.w) : s.w) * o.s;
+}
+
+function inkTiltEdges(s, o) {
+  var edges = inkStrokeOutline(s).map(function (p) { return [p[0] * o.s + o.x, p[1] * o.s + o.y]; });
+  edges.push(edges[0]);
+  return edges;
 }
 
 function inkTouches(pts, e, reach) {
@@ -194,9 +209,21 @@ function inkTouches(pts, e, reach) {
   return false;
 }
 
-function inkNearEraser(p, e, reach) {
+function inkNearEraser(p, e, reach, stroke, width, thinning) {
+  var nib = stroke.tilt && inkNibEllipse(p[3], p[4], stroke.tiltStrength);
   for (var j = 1; j < e.length; j++) {
-    if (inkDistToSegment(p, e[j - 1], e[j]) <= reach) return true;
+    if (!nib) {
+      if (inkDistToSegment(p, e[j - 1], e[j]) <= reach) return true;
+      continue;
+    }
+    // Reach the visible side of the nib when cutting a broad tilted stroke.
+    var a = e[j - 1], b = e[j], dx = b[0] - a[0], dy = b[1] - a[1], len2 = dx * dx + dy * dy;
+    var t = len2 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2)) : 0;
+    var x = p[0] - (a[0] + t * dx), y = p[1] - (a[1] + t * dy), d = Math.hypot(x, y);
+    if (d <= reach) return true;
+    var ellipseDistance = Math.sqrt((nib.yy*x*x - 2*nib.xy*x*y + nib.xx*y*y) / (nib.xx*nib.yy - nib.xy*nib.xy));
+    var radius = width * (0.5 + thinning * (p[2] - 0.5));
+    if (d - reach <= radius * d / ellipseDistance) return true;
   }
   return false;
 }
@@ -206,11 +233,16 @@ function inkSplitStroke(s, o, e, reach, ctx) {
   var pts = inkDensify(inkAbsPoints(s, o), Math.max(reach * 0.4, 0.5 / (o.s || 1)));
   var pieces = [], run = [];
   var w = s.w * o.s;
+  var thinning = s.tilt && inkFreehandOptions(s.b, w, false, true, s.ps, s.linearPressure).thinning;
   function flush() {
     if (run.length >= 2 && inkPathLength(run) > w * 0.8) {
       var flat = [];
       run.forEach(function (p) { flat.push(inkRound(p[0]), inkRound(p[1]), p[2]); });
       var base = inkCopyStroke(s);
+      if (base.tilt) {
+        base.tilt = [];
+        run.forEach(function (p) { base.tilt.push(inkRound(p[3]), inkRound(p[4])); });
+      }
       base.id = inkNewId();
       base.w = w;
       var piece = inkMakeStroke(base, flat, ctx, { z: (s.k || 1) / (o.s || 1) }, ctx.kind === 'doc' ? s.a : null);
@@ -222,7 +254,7 @@ function inkSplitStroke(s, o, e, reach, ctx) {
     run = [];
   }
   for (var i = 0; i < pts.length; i++) {
-    if (inkNearEraser(pts[i], e, reach)) flush();
+    if (inkNearEraser(pts[i], e, reach, s, w, thinning)) flush();
     else run.push(pts[i]);
   }
   flush();
@@ -249,7 +281,10 @@ function inkErase(views, m) {
     var b = inkAbsBox(s, o);
     if (b.x1 < eb.x0 - r || b.x0 > eb.x1 + r || b.y1 < eb.y0 - r || b.y0 > eb.y1 + r) return;
     var reach = r + inkAbsWidth(s, o) / 2;
-    if (!inkTouches(inkAbsPoints(s, o), e, reach)) return;
+    if (s.tilt) {
+      var edges = inkTiltEdges(s, o);
+      if (!inkPointInPoly(e[0], edges) && !inkTouches(edges, e, r)) return;
+    } else if (!inkTouches(inkAbsPoints(s, o), e, reach)) return;
     removed.push(s);
     if (m.mode === 'partial') added = added.concat(inkSplitStroke(s, o, e, r + 0.5 / v.z, ctx));
   });
@@ -372,6 +407,11 @@ function inkLasso(views, m) {
     if (!o) return;
     var b = inkAbsBox(s, o);
     if (b.x1 < pb.x0 || b.x0 > pb.x1 || b.y1 < pb.y0 || b.y0 > pb.y1) return;
+    if (s.tilt) {
+      var edges = inkTiltEdges(s, o);
+      if (inkPointInPoly(edges[0], poly) || inkPointInPoly(poly[0], edges) || inkTouches(edges, ring, 0)) ids.push(s.id);
+      return;
+    }
     var pts = inkAbsPoints(s, o);
     for (var k = 0; k < pts.length; k++) {
       if (inkPointInPoly(pts[k], poly)) { ids.push(s.id); return; }
@@ -447,6 +487,21 @@ function inkTransformFn(views, m) {
   };
 }
 
+function inkTransformTilt(stroke, m) {
+  if (!stroke.tilt) return;
+  var c = Math.cos(m.rot || 0), sn = Math.sin(m.rot || 0);
+  var sx = m.sx || 1, sy = m.sy || 1;
+  if (!m.rot && sx === sy && sx > 0) return;
+  for (var i = 0; i < stroke.tilt.length; i += 2) {
+    var x = inkTiltSlope(stroke.tilt[i]), y = inkTiltSlope(stroke.tilt[i + 1]);
+    var length = Math.hypot(x * sx, y * sy);
+    if (!length) continue;
+    var ratio = Math.hypot(x, y) / length;
+    stroke.tilt[i] = Math.atan((x * sx * c - y * sy * sn) * ratio) * 180 / Math.PI;
+    stroke.tilt[i + 1] = Math.atan((x * sx * sn + y * sy * c) * ratio) * 180 / Math.PI;
+  }
+}
+
 function inkTransformPreview(views, m) {
   var sel = inkSelected();
   if (sel.length > 40) return; // big selections: the page shows the box only
@@ -460,6 +515,7 @@ function inkTransformPreview(views, m) {
       if (!layer || !o) return;
       var abs = inkTriples(s.pts).map(function (p) { return fn(p[0] * o.s + o.x, p[1] * o.s + o.y); });
       var t = inkCopyStroke(s);
+      inkTransformTilt(t, m);
       t.pts = [];
       abs.forEach(function (q, i) { t.pts.push((q[0] - o.x) / o.s, (q[1] - o.y) / o.s, s.pts[i * 3 + 2]); });
       t.w = s.w * wScale;
@@ -481,7 +537,11 @@ function inkTransformCommit(views, m) {
   var v = inkView(views);
   var fn = inkTransformFn(views, m);
   var wScale = Math.sqrt(Math.abs((m.sx || 1) * (m.sy || 1)));
-  inkReplaceSelection(olds.map(function (s) { return inkTransformed(s, views.active, v, fn, wScale); }), olds, m.rot ? '旋转' : '缩放');
+  inkReplaceSelection(olds.map(function (s) {
+    var t = inkTransformed(s, views.active, v, fn, wScale);
+    if (t) inkTransformTilt(t, m);
+    return t;
+  }), olds, m.rot ? '旋转' : '缩放');
 }
 
 function inkRecolorSelection(color) {
@@ -752,11 +812,12 @@ function inkBindSelectionAt(views, m) {
 function inkTapCard(views, m) {
   var key = inkCardAt(views, m.x, m.y);
   if (!key) return false;
-  var sc = views.sc;
+  var sc = views.sc, page = INK_UI;
   sc.focusNoteInMindMapById(key);
   var tries = 0;
   var go = function () {
     inkSafe(function () {
+      if (INK_PANES.map !== page) return;
       var nc = sc.notebookController;
       var fn = nc ? nc.focusNote : null;
       if (!fn || String(fn.noteId) !== key) {
@@ -765,19 +826,22 @@ function inkTapCard(views, m) {
           return;
         }
         // The selection never landed: FocusNote would focus some other card.
-        inkCall('error', '没能进入聚焦：卡片没有被选中，请再双击一次');
+        inkWithPage(page, function () { inkCall('error', '没能进入聚焦：卡片没有被选中，请再双击一次'); });
         return;
       }
-      inkApp().processCommandWithKeyFlagsInWindow('FocusNote', 0, INK_ADDONS[0].window);
+      inkApp().processCommandWithKeyFlagsInWindow('FocusNote', 0, page.addon.window);
       // The canvas is rebuilt for the focus layer; re-attach the ink right away.
       NSTimer.scheduledTimerWithTimeInterval(0.35, false, function () {
         inkSafe(function () {
-          var v = inkSync(INK_ADDONS[0]);
-          if (INK_UI && v && v.active) {
-            INK_UI.web.frame = v.active.host.frame;
-            inkCall('setView', inkSurfView(v.active));
+          if (INK_PANES.map !== page) return;
+          inkLayoutOverlay(page.addon);
+          if (!INK_PANES.map) return;
+          inkWithPage(INK_PANES.map, function () {
+            var v = inkSync(page.addon);
+            if (!v || !v.active) return;
+            inkCall('setView', inkViewInfo(v));
             inkPushState(v, { nodes: true, sel: true });
-          }
+          });
         });
       });
     });
@@ -796,9 +860,10 @@ function inkPick(views, m) {
     if (!inkOnSurface(s, ctx) || inkLayerHidden(inkLayerOfStroke(s))) return;
     var o = inkOrigin(s);
     if (!o) return;
-    var pts = inkAbsPoints(s, o);
+    var pts = s.tilt ? inkTiltEdges(s, o) : inkAbsPoints(s, o);
+    if (s.tilt && inkPointInPoly(p, pts)) { bestD = 0; best = s; return; }
     for (var i = 1; i < pts.length; i++) {
-      var d = inkDistToSegment(p, pts[i - 1], pts[i]) - inkAbsWidth(s, o) / 2;
+      var d = inkDistToSegment(p, pts[i - 1], pts[i]) - (s.tilt ? 0 : inkAbsWidth(s, o) / 2);
       if (d < bestD) {
         bestD = d;
         best = s;
@@ -820,7 +885,8 @@ function inkSelectionDrawing(views) {
     });
     return {
       tool: s.tool, b: inkBrushOf(s.tool, s.b), color: s.color, op: s.op == null ? 1 : s.op, size: s.w * o.s * v.z,
-      ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, shape: !!s.shape, closed: !!s.closed, dash: !!s.dash, pts: pts
+      ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, tilt: s.tilt, tiltStrength: s.tiltStrength,
+      shape: !!s.shape, closed: !!s.closed, dash: !!s.dash, pts: pts
     };
   });
 }

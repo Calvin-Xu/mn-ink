@@ -36,21 +36,27 @@ function inkStopTimer() {
 }
 
 function inkTick(addon) {
+  if (INK_TOOLBAR && INK_TOOLBAR.addon !== addon) return;
   var docShown = !!INK_SURF.doc;
   // Mind maps only need a slow pulse; PDFs recycle page views on scroll.
   if (!docShown && INK_TICKS % 4 !== 0) return;
   var views = inkSync(addon);
-  if (!views) return;
+  if (!views) { if (INK_UI) inkCloseOverlay(); return; }
+  if (INK_UI && INK_UI.addon === addon) {
+    if (INK_UI.topicId !== views.topicId) inkCloseOverlay();
+    else inkReconcilePages(addon, views);
+  }
   if (INK_TICKS % 8 === 0 && inkReloadIfChanged()) {
     inkRerenderAll(addon);
     if (INK_UI) {
-      inkCall('layers', inkLayersInfo());
-      inkPushState(inkFindViews(addon) || views, { nodes: true, sel: true });
+      inkRefreshPages(inkFindViews(addon) || views);
     }
   }
   if (INK_TICKS % 8 === 0) inkHookMNPens(addon, views);
   if (INK_TICKS % 4 === 0) inkCheckMNNative(addon, views);
-  if (INK_UI && INK_TICKS % 4 === 0) inkPushCards(views, false); // cards moved / branch folded
+  if (INK_PANES.map && INK_TICKS % 4 === 0) inkWithPage(INK_PANES.map, function () {
+    inkPushCards(Object.assign({}, views, { active: views.map }), false);
+  });
   if (INK_UI) inkGuardMNPen(addon);
 }
 
@@ -119,7 +125,7 @@ function inkHookMNPens(addon, views) {
       if (take) {
         inkStripMNActions(k, t.pen);
         t.pen.addTargetActionForControlEvents(addon, sel, 1 << 6);
-        t.pen.selected = !!(INK_UI && INK_UI.surface === k);
+        t.pen.selected = !!INK_PANES[k];
       } else {
         inkRestoreMNActions(k);
       }
@@ -204,7 +210,7 @@ function inkOnMNPen(addon, kind) {
   NSTimer.scheduledTimerWithTimeInterval(0.05, false, function () {
     inkSafe(function () {
       inkGuardMNPen(addon);
-      if (INK_UI && INK_UI.surface === kind) inkCloseOverlay();
+      if (INK_UI) inkRequestClose(INK_UI, false);
       else inkOpenOverlay(addon, kind);
       inkMarkMNPens();
     });
@@ -216,7 +222,7 @@ function inkMarkMNPens() {
   if (!inkTakeoverOn() || INK_MN_NATIVE) return;
   ['map', 'doc'].forEach(function (k) {
     var t = INK_MN[k];
-    if (t && t.pen.window) t.pen.selected = !!(INK_UI && INK_UI.surface === k);
+    if (t && t.pen.window) t.pen.selected = !!INK_PANES[k];
   });
 }
 
@@ -229,8 +235,7 @@ function inkOnUndoChange(addon) {
       var views = inkRerenderAll(addon);
       if (INK_UI && views) {
         views = inkFindViews(addon) || views;
-        inkCall('layers', inkLayersInfo());
-        inkPushState(views, { nodes: true, sel: true });
+        inkRefreshPages(views);
       }
     });
   });

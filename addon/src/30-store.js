@@ -32,6 +32,8 @@
 //   dash   dashed shape outline
 //   a      group key (see above); null = "_"
 //   pts    flat [x, y, p, x, y, p, …] relative to the group's origin
+//   tilt   optional [tiltX, tiltY, …] in degrees, one pair per point
+//   tiltStrength   nib response when this stroke was drawn (0–1)
 // ---------------------------------------------------------------------------
 
 var INK_STORE = null; // { topicId, strokes, byId, noteId, sig, file, dirty: {key: true} }
@@ -62,6 +64,7 @@ function inkCleanStroke(s) {
   if (s.b) o.b = s.b;
   if (s.ps != null) o.ps = s.ps;
   if (s.linearPressure) o.linearPressure = true;
+  if (s.tilt) { o.tilt = s.tilt; o.tiltStrength = s.tiltStrength; }
   if (s.sim) o.sim = true;
   if (s.shape) o.shape = true;
   if (s.closed) o.closed = true;

@@ -11,13 +11,13 @@ test('a split or resized pane clears only the part of the right-side buttons ins
   const web = { window: win, bounds: {}, convertRectToView: () => pane };
   const updates = [];
   world.INK_UI = { web, macCapsule: true };
-  world.inkFindViews = () => ({ active: { host: { frame: pane } } });
+  const ctx = { host: { frame: pane } };
   world.inkCall = (key, value) => { assert.equal(key, 'toolbarInsets'); updates.push({ ...value }); };
-  world.inkLayoutOverlay();
+  world.inkLayoutPage(ctx);
   pane.width -= 32;
-  world.inkLayoutOverlay(); // only the horizontal clearance changes
+  world.inkLayoutPage(ctx); // only the horizontal clearance changes
   pane.x = 0;
-  world.inkLayoutOverlay(); // the whole right-side control is outside this pane
-  world.inkLayoutOverlay();
+  world.inkLayoutPage(ctx); // the whole right-side control is outside this pane
+  world.inkLayoutPage(ctx);
   assert.deepEqual(updates, [74, 42, 8].map(right => ({ top: 120, bottom: 112, right })));
 });

@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import IOKit.hidsystem
 
 // Global coordinates, device and window IDs never leave the helper.
 struct PenWindowPosition: Encodable {
@@ -16,6 +17,8 @@ struct PenSample: Encodable {
     var contact: Bool
     var phase: String
     var pos: PenWindowPosition? = nil
+    var tiltX: Double? = nil
+    var tiltY: Double? = nil
 }
 
 struct TargetPenWindow: Equatable {
@@ -117,18 +120,26 @@ enum TabletUpdate {
 
 struct TabletInput {
     private var erasers: [Int: Bool] = [:]
+    private var tiltDevices: Set<Int> = []
     private var activeID: Int?
     private var tipDown = false
     private var downTime: Double?
 
     mutating func clear() {
         erasers.removeAll()
+        tiltDevices.removeAll()
         activeID = nil
         tipDown = false
         downTime = nil
     }
 
-    mutating func proximity(id: Int, entering: Bool, eraser: Bool) -> TabletUpdate? {
+    mutating func proximity(id: Int, entering: Bool, eraser: Bool, capabilities: Int = 0) -> TabletUpdate? {
+        let tiltMask = NX_TABLET_CAPABILITY_TILTXMASK | NX_TABLET_CAPABILITY_TILTYMASK
+        if entering && capabilities & Int(tiltMask) == Int(tiltMask) {
+            tiltDevices.insert(id)
+        } else {
+            tiltDevices.remove(id)
+        }
         if entering {
             erasers[id] = eraser
         } else {
@@ -161,7 +172,7 @@ struct TabletInput {
     }
 
     mutating func point(id: Int, pressure: Double, onTip: Bool, type: NSEvent.EventType,
-                        time: Double) -> TabletUpdate {
+                        time: Double, tilt: NSPoint? = nil) -> TabletUpdate {
         let value = pressure.isFinite ? max(0, min(1, pressure)) : 0
         let wasDown = id == activeID && tipDown
         let hoverOnly = type == .mouseMoved && !wasDown
@@ -175,8 +186,22 @@ struct TabletInput {
         if phase == "down" { downTime = time } else if !contact { downTime = nil }
         activeID = id
         tipDown = contact
-        return .sample(PenSample(t: time, pressure: contact ? value : 0, eraser: erasers[id] ?? false,
-                                 contact: contact, phase: phase))
+        var sample = PenSample(t: time, pressure: contact ? value : 0, eraser: erasers[id] ?? false,
+                               contact: contact, phase: phase)
+        // A helper launched with the pen already in proximity can miss the
+        // capability mask. An actual tilted sample establishes support even
+        // for drivers that leave the capability bits unset. Keep reporting a
+        // supported upright pen, while a pressure-only device omits both axes.
+        if let tilt, tilt.x.isFinite, tilt.y.isFinite {
+            if tilt != .zero { tiltDevices.insert(id) }
+            if contact && tiltDevices.contains(id) {
+                // NSEvent.tilt is normalized, with positive X right and Y
+                // toward the bottom of the tablet. PointerEvent uses degrees.
+                sample.tiltX = Double(min(1, max(-1, tilt.x))) * 90
+                sample.tiltY = Double(min(1, max(-1, tilt.y))) * 90
+            }
+        }
+        return .sample(sample)
     }
 
     mutating func read(_ event: NSEvent) -> TabletUpdate? {
@@ -191,13 +216,14 @@ struct TabletInput {
         default: return nil
         }
         if event.type == .tabletProximity || (event.type != .tabletPoint && event.subtype == .tabletProximity) {
-            return proximity(id: event.deviceID, entering: event.isEnteringProximity, eraser: event.pointingDeviceType == .eraser)
+            return proximity(id: event.deviceID, entering: event.isEnteringProximity, eraser: event.pointingDeviceType == .eraser,
+                             capabilities: event.capabilityMask)
         }
         // The mouse pressure field can be quantized. The embedded tablet field has full precision.
         let full = event.cgEvent?.getDoubleValueField(.tabletEventPointPressure) ?? 0
         let fallback: Double = event.type == .mouseMoved ? 0 : Double(event.pressure)
         return point(id: event.deviceID, pressure: full > 0 ? full : fallback,
-                     onTip: event.buttonMask.contains(.penTip), type: event.type, time: time)
+                     onTip: event.buttonMask.contains(.penTip), type: event.type, time: time, tilt: event.tilt)
     }
 }
 

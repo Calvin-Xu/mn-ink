@@ -31,15 +31,16 @@ function fixture() {
     }
     now = to;
   }
-  function packet(phase, at, pressure, eraser = false, pos) {
-    message({ t: origin + at, pressure, eraser, phase, pos, contact: phase === 'down' || phase === 'move' });
+  function packet(phase, at, pressure, eraser = false, pos, angles) {
+    message({ t: origin + at, pressure, eraser, phase, pos, contact: phase === 'down' || phase === 'move', ...angles });
   }
-  const read = [];
+  const read = [], angles = [];
   function pointer(type, kind, id = 1, isPrimary = true, buttons = 1, x = 150, at = now) {
     const e = { type: 'pointer' + type, pointerType: kind, timeStamp: at, pointerId: id, isPrimary, buttons, clientX: x, clientY: 100 };
     window.mnTabletDispatchEvent(e, () => {
       const sample = window.mnTabletSampleForEvent(e);
       read.push(sample ? [sample.pressure, sample.eraser] : null);
+      angles.push(sample && [sample.tiltX, sample.tiltY]);
     });
   }
   const resets = [];
@@ -51,7 +52,7 @@ function fixture() {
       stopImmediatePropagation() { stopped = true; }, ...extra });
     return stopped;
   }
-  return { window, advance, packet, pointer, read, resets, message, uiEvent, reset: () => message({ reset: true }) };
+  return { window, advance, packet, pointer, read, angles, resets, message, uiEvent, reset: () => message({ reset: true }) };
 }
 
 test('a paired helper distinguishes permission from event tap availability and supports old status packets', () => {
@@ -80,6 +81,18 @@ for (const kind of ['pen', 'mouse', 'touch']) {
     assert.deepEqual(b.read.at(-1), [0.3, false]);
   });
 }
+
+test('native tilt stays paired with its own pressure sample, including upright and legacy pens', () => {
+  const b = fixture();
+  const input = [{tiltX: -45.25, tiltY: 25}, {tiltX: 0, tiltY: 0}, {}, {tiltX: 91, tiltY: 45}, {tiltX: 30}];
+  input.forEach((axes, i) => {
+    b.advance(i * 10);
+    b.packet(i === 0 ? 'down' : 'move', i * 10, 0.5, false, undefined, axes);
+    b.pointer(i === 0 ? 'down' : 'move', 'mouse');
+  });
+  assert.deepEqual(b.angles, [[-45.25, 25], [0, 0], [undefined, undefined], [undefined, undefined], [undefined, undefined]]);
+  assert.ok(b.read.every(s => s[0] === 0.5));
+});
 test('a delayed native down can bind after the initial drawing deadline', () => {
   const b = fixture();
   b.pointer('down', 'pen');
@@ -151,6 +164,20 @@ test('native-only ink replays the buffered tip-down, pressure and lift after bot
   assert.deepEqual(b.emitted, []);
   b.approve(1); b.approve(1);
   assert.deepEqual(b.emitted, [['down', 1, 150, 0.09, false], ['move', 1, 154, 0.92, false], ['up', 1, 154, 0.92, false]]);
+});
+
+test('native-only ink replays the original signed tilt of each buffered sample', () => {
+  const b = positioned(), seen = [];
+  b.window.mnInkNativeEvent = (phase, point, s) => seen.push([phase, s.tiltX, s.tiltY]);
+  const pos = { u: 0.15, v: 0.2, w: 1000, h: 500 };
+  b.packet('down', 0, 0.1, false, pos, { tiltX: 20, tiltY: -40 });
+  b.advance(8);
+  b.packet('move', 8, 0.5, false, pos, { tiltX: 0, tiltY: 0 });
+  b.advance(12);
+  b.packet('up', 12, 0);
+  b.advance(35);
+  b.approve(1);
+  assert.deepEqual(seen, [['down', 20, -40], ['move', 0, 0], ['up', 0, 0]]);
 });
 
 test('denied or newly covered targets never receive native ink; ordered dots retain their own brush tip', () => {

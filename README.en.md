@@ -33,7 +33,7 @@ Ink is vector, drawn straight into MarginNote's own mind map canvas and PDF cont
 | 🎨 **Colours** | favourites + recent + 28-colour palette + **hex input** + system picker |
 | 🔴 **Laser pointer** | glowing trail for presenting; fades away, never saved |
 | 🗒 **Writing paper** | squares / dots / lines in three sizes, shown only while writing |
-| 📄 **PDF pages** | write on documents; ink stays with its page; switch between mind map and PDF when both are on screen |
+| 📄 **PDF pages** | Write directly on the PDF or mind map in split view. PDF ink stays with its page. |
 
 ## 🔗 Deep MarginNote integration
 

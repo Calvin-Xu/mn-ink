@@ -79,9 +79,6 @@
   .colors { width: 206px; }
   .sizes { width: 104px; }
   .hint { color: var(--muted); font-size: 12px; white-space: nowrap; }
-  .surf { display: flex; background: var(--hover); border-radius: 10px; padding: 2px; margin-right: 4px; flex: none; }
-  .surf button { border: 0; background: transparent; height: 30px; padding: 0 9px; border-radius: 8px; font-size: 12px; }
-  .surf button.on { background: var(--pop); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15); font-weight: 600; }
   .sw {
     width: 26px; height: 26px; border-radius: 50%; border: 0; padding: 0; margin: 0 3px; flex: none;
     box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16);
@@ -121,8 +118,6 @@
   #bar.vertical .grip:active { cursor: grabbing; }
   #bar.vertical .grip svg { transform: rotate(90deg); }
   #bar.vertical .sep { width: 26px; height: 1px; margin: 4px 0; }
-  #bar.vertical .surf { flex-direction: column; margin: 0 0 4px; }
-  #bar.vertical .surf button { height: 25px; padding: 0 7px; white-space: nowrap; }
   #bar.vertical .colors { width: 100%; display: grid; grid-template-columns: repeat(2, 20px); gap: 7px 6px; padding: 5px 0; }
   #bar.vertical .sw, #bar.vertical .drop { width: 20px; height: 20px; margin: 0; }
   #bar.vertical .drop svg { width: 16px; height: 16px; }
@@ -214,13 +209,13 @@
     padding: 4px 7px; border-radius: 6px; background: var(--bar); color: var(--ink);
     font: 11px ui-monospace, monospace; box-shadow: var(--shadow);
   }
-  #tabletReadout[hidden] { display: none; }
+  #bar[hidden], #tabletReadout[hidden] { display: none; }
 </style>
 </head>
 <body>
 <canvas id="grid"></canvas>
 <canvas id="live"></canvas>
-<div id="bar"></div>
+<div id="bar" hidden></div>
 <div id="selbar" class="float">
   <button id="selCopy">拷贝</button><button id="selCut">剪切</button><button id="selDup">再制</button>
   <button id="selCard">转为卡片</button><button id="selBind">绑定到卡片</button>
@@ -251,7 +246,7 @@ function newSlot(kind, extra) {
     id: 's' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36), kind: kind,
     brush: kind === 'marker' ? 'marker' : 'fountain', color: kind === 'marker' ? '#ffd60a' : '#1d1d1f',
     sizeMap: kind === 'marker' ? 15 : 2.2, sizeDoc: kind === 'marker' ? 15 : 2.2, op: 1,
-    straight: 'off', vanish: false, snap: true
+    straight: 'off', vanish: false, snap: true, tiltStrength: 70
   };
   for (var k in extra || {}) s[k] = extra[k];
   return s;
@@ -287,7 +282,7 @@ var serverView = null;
 var hist = { canUndo: false, canRedo: false };
 var nodesCanvas = [];               // snap targets (surface units, flat)
 var cardsCanvas = null;             // mind map card frames [x, y, w, h, …]; null = unknown
-var surface = 'map', surfaces = { map: true, doc: false };
+var surface = 'map', pairedPanes = false, toolbarSurface = 'map', toolbarSelection = false;
 var layersInfo = { active: 'default', layers: [{ id: 'default', name: '默认图层', hidden: false, n: 0 }] };
 var hasClip = false;
 var prevTool = null;
@@ -314,6 +309,7 @@ function merge(saved) {
   }
   if (!prefs.slots.length) prefs.slots = JSON.parse(JSON.stringify(DEFAULT_PREFS.slots));
   prefs.slots.forEach(function (s) {
+    if (!Number.isFinite(s.tiltStrength)) s.tiltStrength = 70;
     if (!INK_BRUSHES[s.brush]) s.brush = s.kind === 'marker' ? 'marker' : 'fountain';
     if (s.kind === 'marker') s.brush = 'marker';
   });
@@ -334,12 +330,12 @@ function penSlot() {
   return activeSlot() || slotById(prefs.lastPen) || prefs.slots[0];
 }
 
-function slotSize(s) {
-  return surface === 'doc' ? s.sizeDoc : s.sizeMap;
+function slotSize(s, target) {
+  return (target || surface) === 'doc' ? s.sizeDoc : s.sizeMap;
 }
 
 function setSlotSize(s, v) {
-  if (surface === 'doc') s.sizeDoc = v; else s.sizeMap = v;
+  if (toolbarSurface === 'doc') s.sizeDoc = v; else s.sizeMap = v;
 }
 
 // ===========================================================================
@@ -354,7 +350,7 @@ var transport = window.__inkTransport || function (url) { location.href = url; }
 function send(m) {
   // A single dot on a card is held briefly to distinguish a double tap.
   // Send it on this surface before a command takes its drawing page away.
-  if (m.t === 'surface' || m.t === 'close' || m.t === 'mnPen') {
+  if (m.t === 'close' || m.t === 'mnPen' || m.t === 'drained') {
     if (leavingPage) return;
     if (window.mnTabletFlushEvents) window.mnTabletFlushEvents();
     if (penId !== null) endPointer({ pointerId: penId, pointerType: 'pen' }, !active);
@@ -558,7 +554,7 @@ function paintStroke(c, s, extraAlpha) {
   }
   var pts = s.pts;
   if (s === active && predicted.length) pts = pts.concat(predicted);
-  var o = INK_FREEHAND.getStroke(pts, inkFreehandOptions(s.brush, s.size, s.sim, !!s.done, s.ps, s.linearPressure));
+  var o = inkFreehandOutline(pts, inkFreehandOptions(s.brush, s.size, s.sim, !!s.done, s.ps, s.linearPressure), s.tilt, s.tiltStrength);
   if (o.length < 3) { c.restore(); return; }
   tracePolygon(c, o);
   c.globalAlpha = info.grain ? alpha * 0.72 : alpha;
@@ -870,10 +866,11 @@ function tabletInput(e) {
   var pen = e.pointerType === 'pen';
   var inverted = pen && (e.button === 5 || (e.buttons & 32) !== 0);
   var native = e === replayEvent ? replaySample : window.mnTabletSampleForEvent && window.mnTabletSampleForEvent(e);
+  var tilt = native && native.contact && Number.isFinite(native.tiltX) && Number.isFinite(native.tiltY) ? native : pen ? e : {};
   if (native && native.contact && Number.isFinite(native.pressure)) {
-    return { pressure: Math.max(0, Math.min(1, native.pressure)), inverted: inverted || native.eraser, source: 'native' };
+    return { pressure: Math.max(0, Math.min(1, native.pressure)), tiltX: tilt.tiltX, tiltY: tilt.tiltY, inverted: inverted || native.eraser, source: 'native' };
   }
-  return { pressure: pen ? e.pressure : null, inverted: inverted, source: pen ? 'pen' : 'mouse' };
+  return { pressure: pen ? e.pressure : null, tiltX: tilt.tiltX, tiltY: tilt.tiltY, inverted: inverted, source: pen ? 'pen' : 'mouse' };
 }
 
 function inkPressure(p) {
@@ -926,7 +923,7 @@ window.mnInkNativeCheck = function (pos, inverted) {
   if (p.x < 0 || p.y < 0 || p.x >= W || p.y >= H) return 'outside active pane';
   if (!window.mnInkNativeInside(p)) return 'over a control';
   if (penId !== null || touches.size || leavingPage) return 'another pointer is active';
-  if (!inverted && !activeSlot() && prefs.tool !== 'eraser' && prefs.tool !== 'shape') return 'drawing tool inactive';
+  if (!inverted && !activeSlot() && prefs.tool !== 'eraser' && prefs.tool !== 'shape' && prefs.tool !== 'lasso') return 'drawing tool inactive';
   return null;
 };
 window.mnInkNativeRequest = function (id, pos) {
@@ -953,11 +950,17 @@ function reportTabletInput(e, input) {
   }
   tabletRange.min = Math.min(p, tabletRange.min);
   tabletRange.max = Math.max(p, tabletRange.max);
+  var angle = '';
+  if (Number.isFinite(input.tiltX) && Number.isFinite(input.tiltY)) {
+    var lean = Math.round(Math.atan(Math.hypot(inkTiltSlope(input.tiltX), inkTiltSlope(input.tiltY))) * 180 / Math.PI);
+    tabletRange.maxLean = Math.max(tabletRange.maxLean || 0, lean);
+    angle = ' · tilt ' + lean + '° from upright (peak ' + tabletRange.maxLean + '°)';
+  }
   var state = window.mnTabletBridgeState ? ' · link ' + window.mnTabletBridgeState() : '';
   if (window.mnTabletPacketStatus && input.source !== 'native') state += ' · ' + window.mnTabletPacketStatus();
   tabletText = (e === replayEvent ? 'Tablet ' : 'Web ') + e.pointerType + ' ' + e.pressure.toFixed(2) + ' · ' +
     input.source + ' ' + tabletRange.min.toFixed(2) + '–' + tabletRange.max.toFixed(2) +
-    ' · ' + (input.inverted ? 'eraser' : 'tip') + ' · buttons ' + e.buttons + state;
+    ' · ' + (input.inverted ? 'eraser' : 'tip') + angle + ' · buttons ' + e.buttons + state;
   renderTabletStatus();
 }
 
@@ -1079,7 +1082,11 @@ function beginDrawingContact(e, input) {
     rejectTouches();
   }
   reportTabletInput(e, input);
-  if (!input.inverted && consumeTap(x, y)) return;
+  if (pairedPanes) send({ t: 'paneContact' });
+  if (!input.inverted && consumeTap(x, y)) {
+    if (pairedPanes) send({ t: 'paneUsed' });
+    return;
+  }
   nativeContact = input.source === 'native';
   var rh = input.inverted ? null : rulerHit(x, y);
   if (rh && rh.kind !== 'edge') {
@@ -1159,7 +1166,14 @@ function canvasMove(e, coalesced, forecast) {
     return;
   }
   var list = coalesced && coalesced.length ? coalesced : [e];
-  for (var i = 0; i < list.length; i++) moveTool(list[i]);
+  for (var i = 0; i < list.length; i++) {
+    var point = list[i];
+    if (pairedPanes && (point.clientX < 0 || point.clientY < 0 || point.clientX >= W || point.clientY >= H)) {
+      endPointer(e, false);
+      return;
+    }
+    moveTool(point);
+  }
   predicted = [];
   if (active && !active.shape && !active.ruler && forecast) {
     forecast.forEach(function (pe) {
@@ -1222,6 +1236,7 @@ function endPointer(e, cancelled) {
     return;
   }
   endTool(e, cancelled);
+  if (pairedPanes && !cancelled) send({ t: 'paneUsed' });
   schedule();
 }
 onCanvasPointer('pointerup', function (e) { endPointer(e, false); });
@@ -1281,7 +1296,10 @@ document.addEventListener('keydown', function (e) {
   else if (cmd && k === 'v' && hasClip) { e.preventDefault(); send({ t: 'paste', x: W / 2, y: H / 2 }); }
   else if (k === 'escape') {
     e.preventDefault();
-    if (mode) { mode = null; cv.className = cursorClass(prefs.tool); renderBar(); }
+    if (mode) {
+      if (mode === 'eyedrop' && pairedPanes) send({ t: 'eyedropMode', enabled: false });
+      mode = null; cv.className = cursorClass(prefs.tool); renderBar();
+    }
     else if (popover) closePopover();
     else if (sel) clearSelection(true);
     else send({ t: 'close' });
@@ -1325,11 +1343,12 @@ function startTool(e, edge, input) {
       lid: ++lidSeq, tool: st.tool, slot: src, isShapeTool: tool === 'shape', brush: st.brush, color: st.color, size: st.size, op: st.op,
       ps: prefs.pressureSens / 100, sim: input.pressure === null || st.tool === 'marker',
       linearPressure: input.pressure !== null && st.tool === 'pen',
+      tiltStrength: inkTiltBrush(st.brush) ? src.tiltStrength / 100 : 0,
       dash: tool === 'shape' && prefs.shapeDash,
       pts: [], shape: null, base: null, p0: null, still: [x, y], t0: performance.now(),
       ruler: edge ? { side: edge.side } : null
     };
-    pushPoint(x, y, inkPressure(input.pressure));
+    pushPoint(x, y, inkPressure(input.pressure), input);
     armHold();
   } else if (tool === 'eraser') {
     if (sel) clearSelection(true);
@@ -1347,13 +1366,28 @@ function startTool(e, edge, input) {
   }
 }
 
-function pushPoint(x, y, p) {
+function pushPoint(x, y, p, input) {
   if (active.ruler) {
     var q = onRuler(x, y, active.ruler.side, active.size / 2);
     x = q[0]; y = q[1];
   }
-  var last = active.pts[active.pts.length - 1];
-  if (last && last[0] === x && last[1] === y) {
+  var count = active.pts.length, last = active.pts[count - 1];
+  var replace = last && last[0] === x && last[1] === y;
+  if (active.tiltStrength > 0) {
+    var previous = active.tilt, tx = 0, ty = 0;
+    if (input && Number.isFinite(input.tiltX) && Number.isFinite(input.tiltY)) {
+      tx = Math.max(-90, Math.min(90, Math.round(input.tiltX * 10) / 10));
+      ty = Math.max(-90, Math.min(90, Math.round(input.tiltY * 10) / 10));
+    } else if (previous) {
+      tx = previous[previous.length - 2]; ty = previous[previous.length - 1];
+    }
+    if (!previous && (tx || ty)) active.tilt = new Array(count * 2).fill(0);
+    if (active.tilt) {
+      var i = (count - (replace ? 1 : 0)) * 2;
+      active.tilt[i] = tx; active.tilt[i + 1] = ty;
+    }
+  }
+  if (replace) {
     last[2] = p;
     return;
   }
@@ -1431,7 +1465,7 @@ function moveTool(e) {
       active.linearPressure = true;
       active.pts.forEach(function (point) { point[2] = p; });
     }
-    pushPoint(x, y, p);
+    pushPoint(x, y, p, holdPressure && active.tilt ? null : input);
     if (Math.hypot(x - active.still[0], y - active.still[1]) > 4) {
       active.still = [x, y];
       armHold();
@@ -1507,12 +1541,14 @@ function strokeMsg(s) {
   if (s.shape) {
     s.shape.pts.forEach(function (p) { flat.push(round(p[0]), round(p[1]), 0.5); });
   } else {
-    if (s.pts.length === 1) s.pts.push([s.pts[0][0] + 0.5, s.pts[0][1] + 0.5, s.pts[0][2]]);
+    if (s.pts.length === 1 && !s.tilt) s.pts.push([s.pts[0][0] + 0.5, s.pts[0][1] + 0.5, s.pts[0][2]]);
     s.pts.forEach(function (p) { flat.push(round(p[0]), round(p[1]), Math.round(p[2] * 10000) / 10000); });
   }
   return {
     t: 'stroke', lid: s.lid, tool: s.tool, b: s.brush, color: s.color, size: s.size, op: s.op,
-    ps: s.shape ? null : s.ps, sim: s.sim, linearPressure: !s.shape && s.linearPressure, shape: !!s.shape, closed: !!(s.shape && s.shape.closed), dash: !!(s.shape && s.dash), pts: flat
+    ps: s.shape ? null : s.ps, sim: s.sim, linearPressure: !s.shape && s.linearPressure,
+    tilt: s.shape ? undefined : s.tilt, tiltStrength: !s.shape && s.tilt ? s.tiltStrength : undefined,
+    shape: !!s.shape, closed: !!(s.shape && s.shape.closed), dash: !!(s.shape && s.dash), pts: flat
   };
 }
 
@@ -1572,6 +1608,7 @@ function commitStroke(s, e) {
     return;
   }
   flushHeldTap();
+  if (pairedPanes) send({ t: 'holdDot', stroke: msg });
   heldTap = { s: s, msg: msg, x: x, y: y, pen: pen, timer: setTimeout(flushHeldTap, DBL_MS) };
 }
 
@@ -1655,11 +1692,17 @@ function flushEraser(force) {
   });
 }
 
-function startEyedrop() {
-  mode = 'eyedrop';
-  cv.className = 'c-copy';
+function setEyedropMode(enabled) {
+  if (!enabled && mode !== 'eyedrop') return;
+  mode = enabled ? 'eyedrop' : null;
+  cv.className = enabled ? 'c-copy' : cursorClass(prefs.tool);
   closePopover();
-  renderBar();
+  if (!bar.hidden) renderBar();
+}
+
+function startEyedrop() {
+  setEyedropMode(true);
+  if (pairedPanes) send({ t: 'eyedropMode', enabled: true });
   toast('吸管：点一下已有的笔迹取色');
 }
 
@@ -1668,9 +1711,10 @@ function renderCardImage(list) {
   if (!list || !list.length) return null;
   var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   list.forEach(function (s) {
+    var pad = s.size * (s.tilt ? 1 + 1.8 * s.tiltStrength : 1);
     for (var i = 0; i + 2 < s.pts.length; i += 3) {
-      x0 = Math.min(x0, s.pts[i] - s.size); x1 = Math.max(x1, s.pts[i] + s.size);
-      y0 = Math.min(y0, s.pts[i + 1] - s.size); y1 = Math.max(y1, s.pts[i + 1] + s.size);
+      x0 = Math.min(x0, s.pts[i] - pad); x1 = Math.max(x1, s.pts[i] + pad);
+      y0 = Math.min(y0, s.pts[i + 1] - pad); y1 = Math.max(y1, s.pts[i + 1] + pad);
     }
   });
   var pad = 12, w = x1 - x0 + pad * 2, h = y1 - y0 + pad * 2;
@@ -1684,7 +1728,7 @@ function renderCardImage(list) {
   list.forEach(function (s) {
     var pts = [];
     for (var i = 0; i + 2 < s.pts.length; i += 3) pts.push([s.pts[i], s.pts[i + 1], s.pts[i + 2]]);
-    var st = { brush: s.b, color: s.color, size: s.size, op: s.op, ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, done: true, dash: s.dash, pts: pts };
+    var st = { brush: s.b, color: s.color, size: s.size, op: s.op, ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, tilt: s.tilt, tiltStrength: s.tiltStrength, done: true, dash: s.dash, pts: pts };
     if (s.shape) st.shape = { pts: pts.map(function (p) { return [p[0], p[1]]; }), closed: s.closed };
     paintStroke(x, st);
   });
@@ -1772,7 +1816,8 @@ function setTool(t) {
 var prefsTimer = 0;
 function savePrefs() {
   clearTimeout(prefsTimer);
-  prefsTimer = setTimeout(function () { send({ t: 'prefs', prefs: prefs }); }, 250);
+  if (pairedPanes) send({ t: 'prefs', prefs: prefs });
+  else prefsTimer = setTimeout(function () { send({ t: 'prefs', prefs: prefs }); }, 250);
 }
 
 var macToolbar = false;
@@ -1893,23 +1938,6 @@ function renderBar() {
   grip.title = !macToolbar ? '移到' + (prefs.barTop ? '底部' : '顶部') : placement === 'vertical'
     ? '拖动或用方向键移动工具栏，点按选择位置' : '选择工具栏位置';
 
-  if (surfaces.map && surfaces.doc) {
-    var sw = el('div', 'surf');
-    [['map', '脑图'], ['doc', 'PDF']].forEach(function (o) {
-      var b = el('button', surface === o[0] ? 'on' : '');
-      b.textContent = o[1];
-      b.setAttribute('aria-pressed', String(surface === o[0]));
-      tap(b, function () {
-        if (surface === o[0]) return;
-        prefs.surface = o[0];
-        send({ t: 'prefs', prefs: prefs });
-        send({ t: 'surface', kind: o[0] });
-      });
-      sw.appendChild(b);
-    });
-    tools.appendChild(sw);
-  }
-
   prefs.slots.forEach(function (s, i) {
     var b = el('button', 'btn tool' + (prefs.tool === s.id ? ' on' : ''), slotIcon(s));
     b.title = (s.kind === 'marker' ? '荧光笔' : INK_BRUSHES[s.brush].name) + ' (' + (i + 1) + ') · 再点一次打开设置';
@@ -1940,7 +1968,7 @@ function renderBar() {
   var tool = prefs.tool;
   var cg = el('div', 'slot colors');
   var colorTarget = slot || (tool === 'shape' ? penSlot() : null);
-  var lassoColors = tool === 'lasso' && sel;
+  var lassoColors = tool === 'lasso' && (toolbarSurface === surface ? !!sel : toolbarSelection);
   if (colorTarget || lassoColors) {
     var listKey = colorTarget && colorTarget.kind === 'marker' ? 'markerColors' : 'penColors';
     prefs[listKey].forEach(function (c, i) {
@@ -1949,7 +1977,7 @@ function renderBar() {
       b.style.background = c;
       b.title = lassoColors ? '把选中的笔迹改成这个颜色' : (on ? '再点一次换颜色' : c.toUpperCase());
       tap(b, function () {
-        if (lassoColors) { send({ t: 'recolor', color: c }); return; }
+        if (lassoColors) { send({ t: 'recolor', surface: toolbarSurface, color: c }); return; }
         if (on) { openPalette(listKey, i, b); return; }
         colorTarget.color = c;
         rememberColor(c);
@@ -1981,7 +2009,7 @@ function renderBar() {
   var sizeTarget = slot || (tool === 'shape' ? penSlot() : null);
   if (sizeTarget) {
     var presets = SIZE_PRESETS[sizeTarget.kind];
-    var cur = slotSize(sizeTarget);
+    var cur = slotSize(sizeTarget, toolbarSurface);
     presets.forEach(function (v, i) {
       var on = Math.abs(cur - v) < 0.01;
       var b = el('button', 'size' + (on ? ' on' : ''));
@@ -2194,7 +2222,7 @@ function prefToggle(label, sub, key) {
   return toggleRow(label, sub, function () { return !!prefs[key]; }, function (v) { prefs[key] = v; });
 }
 
-function slider(label, min, max, step, value, fmt, onInput) {
+function slider(label, min, max, step, value, fmt, onInput, accessibleName) {
   var wrap = el('div', 'slider');
   if (label) {
     var l = el('span', 'lbl');
@@ -2203,6 +2231,7 @@ function slider(label, min, max, step, value, fmt, onInput) {
   }
   var input = el('input');
   input.type = 'range';
+  if (accessibleName || label) input.setAttribute('aria-label', accessibleName || label);
   input.min = min; input.max = max; input.step = step; input.value = value;
   var out = el('output');
   out.textContent = fmt(value);
@@ -2228,7 +2257,7 @@ function slider(label, min, max, step, value, fmt, onInput) {
   return wrap;
 }
 
-function brushPreview(brush, color, op) {
+function brushPreview(brush, color, op, tiltStrength) {
   var c = document.createElement('canvas');
   var d = window.devicePixelRatio || 1;
   c.width = 74 * d; c.height = 24 * d;
@@ -2238,12 +2267,14 @@ function brushPreview(brush, color, op) {
   x.beginPath();
   if (x.roundRect) x.roundRect(0, 0, 74, 24, 7); else x.rect(0, 0, 74, 24);
   x.fill();
-  var pts = [];
+  var pts = [], tilt = [];
   for (var i = 0; i <= 40; i++) {
     var t = i / 40;
     pts.push([8 + t * 58, 12 + Math.sin(t * Math.PI * 2) * 5.5, 0.08 + 0.92 * Math.pow(Math.sin(t * Math.PI), 1.5)]);
+    tilt.push(0, 50);
   }
-  paintStroke(x, { brush: brush, color: color.toLowerCase() === '#ffffff' ? '#1d1d1f' : color, size: brush === 'watercolor' ? 6 : 4, op: op, ps: prefs.pressureSens / 100, sim: false, linearPressure: true, done: true, pts: pts });
+  paintStroke(x, { brush: brush, color: color.toLowerCase() === '#ffffff' ? '#1d1d1f' : color, size: brush === 'watercolor' ? 6 : 4, op: op, ps: prefs.pressureSens / 100, sim: false, linearPressure: true,
+    tilt: inkTiltBrush(brush) ? tilt : null, tiltStrength: tiltStrength / 100, done: true, pts: pts });
   return c;
 }
 
@@ -2261,7 +2292,7 @@ function buildSlotPop() {
     INK_PEN_TYPES.forEach(function (b) {
       var card = el('button', 'brush' + (s.brush === b ? ' on' : ''));
       card.setAttribute('aria-pressed', String(s.brush === b));
-      card.appendChild(brushPreview(b, s.color, s.op));
+      card.appendChild(brushPreview(b, s.color, s.op, s.tiltStrength));
       var label = el('span');
       label.textContent = INK_BRUSHES[b].name;
       card.appendChild(label);
@@ -2282,15 +2313,24 @@ function buildSlotPop() {
   n.appendChild(h4('不透明度'));
   n.appendChild(slider('', 10, 100, 5, Math.round(s.op * 100), function (v) { return v + '%'; }, function (v) { s.op = v / 100; savePrefs(); }));
   if (s.kind === 'pen') {
+    function refreshPreviews() {
+      INK_PEN_TYPES.forEach(function (b, i) {
+        var card = grid.children[i];
+        card.replaceChild(brushPreview(b, s.color, s.op, s.tiltStrength), card.firstChild);
+      });
+    }
     n.appendChild(h4('压感灵敏度（所有笔共用）'));
     n.appendChild(slider('', 0, 100, 5, prefs.pressureSens, function (v) { return v + '%'; }, function (v) {
       prefs.pressureSens = v;
       savePrefs();
-      INK_PEN_TYPES.forEach(function (b, i) {
-        var card = grid.children[i];
-        card.replaceChild(brushPreview(b, s.color, s.op), card.firstChild);
-      });
-    }));
+      refreshPreviews();
+    }, 'Pressure sensitivity'));
+    if (inkTiltBrush(s.brush)) {
+      n.appendChild(h4('笔尖倾斜 · Tilt response'));
+      n.appendChild(slider('', 0, 100, 5, s.tiltStrength, function (v) { return v + '%'; }, function (v) {
+        s.tiltStrength = v; savePrefs(); refreshPreviews();
+      }, 'Tilt response'));
+    }
   }
   n.appendChild(h4('直线'));
   n.appendChild(seg([['off', '关'], ['auto', '自动'], ['always', '始终']], s.straight, function (v) { s.straight = v; savePrefs(); refreshPop(); }));
@@ -2643,7 +2683,10 @@ window.ink = {
     nodesCanvas = o.nodes || [];
     cardsCanvas = o.cards || null;
     surface = o.surface || 'map';
-    surfaces = o.surfaces || surfaces;
+    toolbarSurface = surface;
+    toolbarSelection = false;
+    pairedPanes = !!o.pairedPanes;
+    bar.hidden = o.showToolbar === false;
     hasClip = !!o.clip;
     if (o.layers) layersInfo = o.layers;
     ruler = defaultRuler();
@@ -2652,6 +2695,43 @@ window.ink = {
     drawGrid();
     schedule();
     if (o.storage === 'file') toast('提示：没找到可复用的隐藏笔记，笔迹暂存在本机文件里');
+  },
+  pairedPanes: function (paired) { pairedPanes = !!paired; },
+  toolbarContext: function (o) {
+    var changed = toolbarSurface !== o.surface || toolbarSelection !== o.selected ||
+      hist.canUndo !== o.canUndo || hist.canRedo !== o.canRedo;
+    if (toolbarSurface !== o.surface && !bar.hidden) closePopover();
+    toolbarSurface = o.surface;
+    toolbarSelection = o.selected;
+    hist.canUndo = o.canUndo;
+    hist.canRedo = o.canRedo;
+    if (changed && !bar.hidden) renderBar();
+  },
+  toolbarVisible: function (visible) {
+    if (!visible) closePopover();
+    bar.hidden = !visible;
+    if (visible) renderBar();
+  },
+  forgetDot: function (lid) {
+    if (heldTap && heldTap.msg.lid === lid) {
+      clearTimeout(heldTap.timer);
+      heldTap = null;
+    }
+  },
+  drain: function () { send({ t: 'drained' }); },
+  tabletDiagnostics: setTabletDiagnostics,
+  eyedropMode: setEyedropMode,
+  prefs: function (value) {
+    var oldTool = prefs.tool;
+    merge(value);
+    if (oldTool !== prefs.tool) {
+      mode = null;
+      if (sel && prefs.tool !== 'lasso') clearSelection(true);
+    }
+    cv.className = mode === 'eyedrop' ? 'c-copy' : cursorClass(prefs.tool);
+    if (!bar.hidden) renderBar();
+    drawGrid();
+    schedule();
   },
   nativeViewport: function (r) { nativeViewport = r; },
   nativeHit: function (o) {
@@ -2675,6 +2755,7 @@ window.ink = {
     renderBar();
     if (popover && popover.key === 'layers') refreshPop();
   },
+  hasClip: function (n) { hasClip = n > 0; },
   clip: function (n) {
     hasClip = n > 0;
     if (n) toast('已拷贝 ' + n + ' 笔，轻点空白处可粘贴');
