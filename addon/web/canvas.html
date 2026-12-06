@@ -46,15 +46,19 @@
 
   /* ---- toolbar ---------------------------------------------------------- */
   #bar {
-    position: fixed; left: 50%; transform: translateX(-50%); bottom: 16px;
+    position: fixed; left: 50%; transform: translateX(-50%); bottom: min(var(--ink-bar-bottom, 16px), max(0px, calc(100vh - 60px)));
     display: flex; align-items: center; gap: 1px; padding: 5px 6px;
-    width: max-content; max-width: calc(100vw - 16px); overflow-x: auto; scrollbar-width: none;
+    width: max-content; max-width: calc(100vw - 16px);
     background: var(--bar); border: 0.5px solid var(--line); border-radius: 18px;
     box-shadow: var(--shadow); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px);
-    touch-action: none;
+    touch-action: pan-x;
   }
-  #bar::-webkit-scrollbar { display: none; }
-  #bar.top { top: 76px; bottom: auto; }
+  #bar.top { top: min(var(--ink-bar-top, 76px), max(0px, calc(100vh - 60px))); bottom: auto; }
+  .barTools {
+    display: flex; align-items: center; gap: 1px; min-width: 0;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; overscroll-behavior-x: contain;
+    padding: 3px 2px; margin: -3px 0;
+  }
   .btn {
     position: relative; width: 38px; height: 40px; border: 0; border-radius: 12px; background: transparent;
     display: grid; place-items: center; padding: 0; flex: none; color: var(--ink);
@@ -94,10 +98,18 @@
     height: 34px; padding: 0 15px; margin-left: 4px; border: 0; border-radius: 11px; flex: none;
     background: var(--accent); color: #fff; font-weight: 600; font-size: 14px;
   }
+  @media (max-width: 1024px) {
+    .barTools .btn { width: 34px; }
+    .barTools .sep { margin: 0 3px; }
+    .barTools .colors { width: 180px; }
+    .barTools .sw { margin: 0 2px; }
+    .barTools .sizes { width: 90px; }
+    .barTools .size { width: 30px; }
+  }
 
   /* ---- popovers --------------------------------------------------------- */
   .pop {
-    position: fixed; z-index: 10; padding: 12px; max-height: calc(100vh - 120px); overflow-y: auto;
+    position: fixed; z-index: 10; padding: 12px; max-width: calc(100vw - 16px); overflow-y: auto;
     background: var(--pop); border: 0.5px solid var(--line); border-radius: 16px; box-shadow: var(--shadow);
     -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px);
   }
@@ -384,6 +396,7 @@ function resize() {
   if (!ruler) ruler = defaultRuler();
   drawGrid();
   draw();
+  if (popover) placePopover();
 }
 window.addEventListener('resize', resize);
 
@@ -773,6 +786,7 @@ var tapInfo = null;          // finger tap tracking for gestures / double tap
 var lastTap = null;          // { t, x, y }
 var penId = null;            // pointer drawing right now
 var nativeContact = false, inputEpoch = 0;
+var possibleTabletTouch = null;
 var queuedReleases = new Set();
 // Palm rejection: a hand resting on the screen must neither pan / zoom the
 // view nor count as a two-finger tap (undo). Touches near pen activity, very
@@ -826,6 +840,7 @@ function reportTabletInput(e, input) {
   tabletRange.min = Math.min(p, tabletRange.min);
   tabletRange.max = Math.max(p, tabletRange.max);
   var state = window.mnTabletBridgeState ? ' · link ' + window.mnTabletBridgeState() : '';
+  if (window.mnTabletPacketStatus && input.source !== 'native') state += ' · ' + window.mnTabletPacketStatus();
   tabletReadout.textContent = 'Web ' + e.pointerType + ' ' + e.pressure.toFixed(2) + ' · ' +
     input.source + ' ' + tabletRange.min.toFixed(2) + '–' + tabletRange.max.toFixed(2) +
     ' · ' + (input.inverted ? 'eraser' : 'tip') + ' · buttons ' + e.buttons + state;
@@ -870,7 +885,7 @@ function consumeTap(x, y) {
   return false;
 }
 
-// The optional native bridge may briefly queue mouse-classified events while
+// The optional native bridge may briefly queue pointer events while
 // their matching tablet samples arrive. Capture and sample lists belong to
 // this DOM dispatch, even if the drawing callback runs a few ms later.
 function onCanvasPointer(type, handle) {
@@ -878,7 +893,7 @@ function onCanvasPointer(type, handle) {
     if (type === 'pointerdown') {
       queuedReleases.delete(e.pointerId);
       e.preventDefault();
-      if (e.pointerType === 'mouse' && (e.button === 0 || e.button === 5)) cv.setPointerCapture(e.pointerId);
+      if (e.pointerType !== 'mouse' || e.button === 0 || e.button === 5) cv.setPointerCapture(e.pointerId);
     }
     var coalesced = type === 'pointermove' && e.getCoalescedEvents ? e.getCoalescedEvents() : [];
     var forecast = type === 'pointermove' && e.getPredictedEvents ? e.getPredictedEvents() : [];
@@ -889,7 +904,7 @@ function onCanvasPointer(type, handle) {
       if (release) queuedReleases.delete(e.pointerId);
       handle(e, coalesced, forecast);
     };
-    if (e.pointerType === 'mouse' && window.mnTabletDispatchEvent) window.mnTabletDispatchEvent(e, deliver);
+    if (window.mnTabletDispatchEvent) window.mnTabletDispatchEvent(e, deliver);
     else deliver();
   });
 }
@@ -901,10 +916,11 @@ onCanvasPointer('pointerdown', function (e) {
     return;
   }
   var x = e.clientX, y = e.clientY;
-  if (e.pointerType === 'touch') {
+  var input = tabletInput(e);
+  if (e.pointerType === 'touch' && input.source !== 'native') {
     if (penId !== null || isPalm(e)) { palms.add(e.pointerId); return; } // palm while / right after writing
+    possibleTabletTouch = e.isPrimary && !touches.size && window.mnTabletDispatchEvent ? e : null;
     touches.set(e.pointerId, [x, y]);
-    cv.setPointerCapture(e.pointerId);
     var tnow = performance.now();
     if (!tapInfo) tapInfo = { t: tnow, max: 0, moved: false, x: x, y: y, last: tnow };
     tapInfo.max = Math.max(tapInfo.max, touches.size);
@@ -915,8 +931,13 @@ onCanvasPointer('pointerdown', function (e) {
     gest = gestureInfo();
     return;
   }
-  var input = tabletInput(e);
   if (e.pointerType === 'mouse' && e.button !== 0 && !input.inverted) return;
+  beginDrawingContact(e, input);
+});
+
+function beginDrawingContact(e, input) {
+  var x = e.clientX, y = e.clientY;
+  possibleTabletTouch = null;
   if (penId !== null) endPointer({pointerId: penId, pointerType: 'pen'}, true);
   if (input.pressure !== null) {
     penAt = performance.now();
@@ -931,21 +952,23 @@ onCanvasPointer('pointerdown', function (e) {
       ? { mode: 'rotate', a0: ruler.a, p0: Math.atan2(y - ruler.y, x - ruler.x) }
       : { mode: 'move', x0: x, y0: y, rx: ruler.x, ry: ruler.y };
     penId = e.pointerId;
-    if (e.pointerType !== 'mouse') cv.setPointerCapture(e.pointerId);
     return;
   }
   touches.clear();
   gest = null;
   penId = e.pointerId;
-  if (e.pointerType !== 'mouse') cv.setPointerCapture(e.pointerId);
   startTool(e, rh && rh.kind === 'edge' ? rh : null, input);
   schedule();
-});
+}
 
 onCanvasPointer('pointermove', function (e, coalesced, forecast) {
   var x = e.clientX, y = e.clientY;
   if (e.pointerType === 'pen' && (e.buttons || e.pressure > 0)) penAt = performance.now(); // touching, not hovering
-  if (e.pointerType === 'touch') {
+  if (possibleTabletTouch && possibleTabletTouch.pointerId === e.pointerId && touches.size === 1) {
+    var downInput = tabletInput(possibleTabletTouch);
+    if (downInput.source === 'native') beginDrawingContact(possibleTabletTouch, downInput);
+  }
+  if (e.pointerType === 'touch' && penId !== e.pointerId) {
     if (!touches.has(e.pointerId)) return;
     if ((e.width || 0) > PALM_SIZE || (e.height || 0) > PALM_SIZE) { // grew into a palm
       rejectTouches();
@@ -978,7 +1001,7 @@ onCanvasPointer('pointermove', function (e, coalesced, forecast) {
     if (penId === null) schedule();
   }
   if (e.pointerId !== penId) return;
-  if (!e.buttons) {
+  if (!e.buttons && !(window.mnTabletContactAtEvent && window.mnTabletContactAtEvent(e))) {
     // A lost mouse-up followed by hover must never extend an eraser gesture.
     endPointer(e, true);
     return;
@@ -1039,7 +1062,8 @@ function endTouch(e, cancelled) {
 }
 
 function endPointer(e, cancelled) {
-  if (e.pointerType === 'touch') {
+  if (possibleTabletTouch && possibleTabletTouch.pointerId === e.pointerId) possibleTabletTouch = null;
+  if (e.pointerType === 'touch' && e.pointerId !== penId) {
     endTouch(e, cancelled);
     return;
   }
@@ -1059,6 +1083,7 @@ function endPointer(e, cancelled) {
 onCanvasPointer('pointerup', function (e) { endPointer(e, false); });
 onCanvasPointer('pointercancel', function (e) { endPointer(e, true); });
 function cancelCanvasContact() {
+  possibleTabletTouch = null;
   inputEpoch++;
   queuedReleases.clear();
   if (penId !== null) endPointer({pointerId: penId, pointerType: 'pen'}, true);
@@ -1564,9 +1589,9 @@ function el(tag, cls, html) {
 }
 
 function tap(node, fn) {
-  // pointerup instead of click: no delay and works with the Pencil.
-  node.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
-  node.addEventListener('pointerup', function (e) { e.stopPropagation(); e.preventDefault(); fn(e); });
+  // Native button activation covers genuine clicks, Pencil taps, keyboard and
+  // accessibility presses. A horizontal scroll must not also activate a tool.
+  node.addEventListener('click', function (e) { e.stopPropagation(); fn(e); });
 }
 
 function cursorClass(t) {
@@ -1596,18 +1621,22 @@ function savePrefs() {
 }
 
 function renderBar() {
+  var oldTools = bar.querySelector('.barTools'), offset = oldTools ? oldTools.scrollLeft : 0;
   bar.innerHTML = '';
   bar.className = prefs.barTop ? 'top' : '';
   var grip = el('button', 'grip', ICONS.grip);
   grip.title = '移到' + (prefs.barTop ? '底部' : '顶部');
   tap(grip, function () { prefs.barTop = !prefs.barTop; savePrefs(); closePopover(); renderBar(); showSelBar(); });
   bar.appendChild(grip);
+  var tools = el('div', 'barTools');
+  bar.appendChild(tools);
 
   if (surfaces.map && surfaces.doc) {
     var sw = el('div', 'surf');
     [['map', '脑图'], ['doc', 'PDF']].forEach(function (o) {
       var b = el('button', surface === o[0] ? 'on' : '');
       b.textContent = o[1];
+      b.setAttribute('aria-pressed', String(surface === o[0]));
       tap(b, function () {
         if (surface === o[0]) return;
         prefs.surface = o[0];
@@ -1616,31 +1645,33 @@ function renderBar() {
       });
       sw.appendChild(b);
     });
-    bar.appendChild(sw);
+    tools.appendChild(sw);
   }
 
   prefs.slots.forEach(function (s, i) {
     var b = el('button', 'btn tool' + (prefs.tool === s.id ? ' on' : ''), slotIcon(s));
     b.title = (s.kind === 'marker' ? '荧光笔' : INK_BRUSHES[s.brush].name) + ' (' + (i + 1) + ') · 再点一次打开设置';
     b.dataset.key = s.id;
+    b.setAttribute('aria-pressed', String(prefs.tool === s.id));
     if (s.vanish) b.appendChild(el('span', 'tag', '◌'));
     tap(b, function () {
       if (prefs.tool === s.id) togglePopover('slot', b);
       else setTool(s.id);
     });
-    bar.appendChild(b);
+    tools.appendChild(b);
   });
   FIXED_TOOLS.forEach(function (t) {
     var b = el('button', 'btn tool' + (prefs.tool === t ? ' on' : ''), ICONS[t]);
     b.title = TOOL_TITLES[t] + (POPS[t] ? ' · 再点一次打开设置' : '');
     b.dataset.key = t;
+    b.setAttribute('aria-pressed', String(prefs.tool === t));
     tap(b, function () {
       if (prefs.tool === t && POPS[t]) togglePopover(t, b);
       else setTool(t);
     });
-    bar.appendChild(b);
+    tools.appendChild(b);
   });
-  bar.appendChild(el('div', 'sep'));
+  tools.appendChild(el('div', 'sep'));
 
   // Colours: fixed-width slot so nothing moves when the tool changes.
   var slot = activeSlot();
@@ -1681,8 +1712,8 @@ function renderBar() {
     }[tool] || '';
     cg.appendChild(hint);
   }
-  bar.appendChild(cg);
-  bar.appendChild(el('div', 'sep'));
+  tools.appendChild(cg);
+  tools.appendChild(el('div', 'sep'));
 
   var sg = el('div', 'slot sizes');
   var sizeTarget = slot || (tool === 'shape' ? penSlot() : null);
@@ -1715,38 +1746,39 @@ function renderBar() {
       sg.appendChild(b);
     });
   }
-  bar.appendChild(sg);
-  bar.appendChild(el('div', 'sep'));
+  tools.appendChild(sg);
+  tools.appendChild(el('div', 'sep'));
 
   var rb = el('button', 'btn' + (prefs.ruler ? ' on' : ''), ICONS.ruler);
   rb.title = '尺子 (R)';
   tap(rb, function () { prefs.ruler = !prefs.ruler; savePrefs(); renderBar(); schedule(); });
-  bar.appendChild(rb);
+  tools.appendChild(rb);
   var lb = el('button', 'btn', ICONS.layers);
   lb.title = '图层（当前：' + layerName(layersInfo.active) + '）';
   lb.dataset.key = 'layers';
   tap(lb, function () { togglePopover('layers', lb); });
-  bar.appendChild(lb);
+  tools.appendChild(lb);
   var gb = el('button', 'btn' + (prefs.grid !== 'none' ? ' on' : ''), ICONS.gear);
   gb.title = '设置与书写背景 (G)';
   gb.dataset.key = 'settings';
   tap(gb, function () { togglePopover('settings', gb); });
-  bar.appendChild(gb);
+  tools.appendChild(gb);
   var u = el('button', 'btn', ICONS.undo);
   u.title = '撤销（与 MarginNote 共用）⌘Z';
   u.disabled = !hist.canUndo;
   tap(u, function () { send({ t: 'undo' }); });
-  bar.appendChild(u);
+  tools.appendChild(u);
   var r = el('button', 'btn', ICONS.redo);
   r.title = '重做 ⇧⌘Z';
   r.disabled = !hist.canRedo;
   tap(r, function () { send({ t: 'redo' }); });
-  bar.appendChild(r);
+  tools.appendChild(r);
 
   var done = el('button', 'done');
   done.textContent = '完成';
   tap(done, function () { send({ t: 'close' }); });
   bar.appendChild(done);
+  tools.scrollLeft = offset;
 }
 
 function layerName(id) {
@@ -1758,6 +1790,20 @@ function layerName(id) {
 // Popovers
 // ===========================================================================
 var popover = null; // { key, node, anchor }
+var toolbarInsets = null;
+function setToolbarInsets(insets) {
+  toolbarInsets = insets || null;
+  var style = document.documentElement.style;
+  if (insets) {
+    style.setProperty('--ink-bar-top', insets.top + 'px');
+    style.setProperty('--ink-bar-bottom', insets.bottom + 'px');
+  } else {
+    style.removeProperty('--ink-bar-top');
+    style.removeProperty('--ink-bar-bottom');
+  }
+  if (popover) placePopover();
+}
+
 var POPS = {
   slot: function () { return buildSlotPop(); },
   shape: function () { return buildShapePop(); },
@@ -1784,12 +1830,21 @@ function openPop(key, anchor, node) {
   node.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
   document.body.appendChild(node);
   popover = { key: key, node: node, anchor: anchor };
-  var a = anchor.getBoundingClientRect(), bb = bar.getBoundingClientRect();
-  var w = node.offsetWidth, h = node.offsetHeight;
+  placePopover();
+}
+
+function placePopover() {
+  var node = popover.node, a = popover.anchor.getBoundingClientRect(), bb = bar.getBoundingClientRect();
+  var minY = toolbarInsets ? toolbarInsets.top : 8;
+  var maxY = H - (toolbarInsets ? toolbarInsets.bottom : 8);
+  var fromBar = prefs.barTop ? bb.bottom + 10 : bb.top - 10;
+  var space = prefs.barTop ? maxY - fromBar : fromBar - minY;
+  if (space < 48) space = prefs.barTop ? H - fromBar - 8 : fromBar - 8;
+  node.style.maxHeight = Math.max(24, space) + 'px';
+  var w = node.offsetWidth;
   var left = Math.max(8, Math.min(W - w - 8, a.left + a.width / 2 - w / 2));
-  var top = prefs.barTop ? bb.bottom + 10 : bb.top - h - 10;
   node.style.left = left + 'px';
-  node.style.top = Math.max(8, top) + 'px';
+  node.style.top = Math.max(8, prefs.barTop ? fromBar : fromBar - node.offsetHeight) + 'px';
 }
 
 // Rebuild the open popover in place (after a setting inside it changed).
@@ -1827,9 +1882,13 @@ function toggleRow(label, sub, get, set) {
     l.appendChild(small);
   }
   var t = el('button', 'toggle' + (get() ? ' on' : ''));
+  t.setAttribute('role', 'switch');
+  t.setAttribute('aria-label', label);
+  t.setAttribute('aria-checked', String(!!get()));
   tap(t, function () {
     set(!get());
     t.classList.toggle('on', get());
+    t.setAttribute('aria-checked', String(!!get()));
     savePrefs();
     renderBar();
     schedule();
@@ -1897,6 +1956,7 @@ function buildSlotPop() {
     var grid = el('div', 'brushes');
     INK_PEN_TYPES.forEach(function (b) {
       var card = el('button', 'brush' + (s.brush === b ? ' on' : ''));
+      card.setAttribute('aria-pressed', String(s.brush === b));
       card.appendChild(brushPreview(b, s.color, s.op));
       var label = el('span');
       label.textContent = INK_BRUSHES[b].name;
@@ -2259,6 +2319,7 @@ window.ink = {
   },
   init: function (o) {
     merge(o.prefs);
+    setToolbarInsets(o.toolbarInsets);
     tabletReadout.hidden = !prefs.tabletDiagnostics;
     if (o.view) {
       view.minZ = o.view.minZ || view.minZ;
@@ -2280,6 +2341,7 @@ window.ink = {
     schedule();
     if (o.storage === 'file') toast('提示：没找到可复用的隐藏笔记，笔迹暂存在本机文件里');
   },
+  toolbarInsets: setToolbarInsets,
   setView: function (v) {
     serverView = v;
     applyServerView();

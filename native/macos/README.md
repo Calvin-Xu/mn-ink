@@ -11,9 +11,10 @@ npm run build:tablet
 ```
 
 1. Copy `dist/MN Ink Tablet Bridge.app` to your Applications folder and open it. Its pencil-tip menu shows the connection status.
-2. Open `dist/MNInk-Tablet-v0.5.2.mnaddon` with MarginNote. Accept the extension update and follow MarginNote's restart prompt. It updates the existing MN Ink extension in place. The original extension ID, preferences and notebook storage keys are retained.
+2. Open the versioned `MNInk-Tablet-*.mnaddon` file from this build's `dist` folder with MarginNote. Accept the extension update and follow MarginNote's restart prompt. It updates the existing MN Ink extension in place. The original extension ID, preferences and notebook storage keys are retained.
 3. Open a study set containing a PDF or mind map and click **MN Ink · Tablet** in its toolbar. With the MN Ink drawing toolbar visible, the helper shows **Connected to MN Ink**. If it shows **Input Monitoring required**, choose **Enable Input Monitoring…** and allow **MN Ink Tablet Bridge** in System Settings. If macOS requests a relaunch, reopen the helper.
-4. Open MN Ink's gear menu and enable **Tablet input**. Draw a light–firm–light line in one motion. When the bridge supplies samples, the readout shows **native** with the measured pressure range. Flip the pen and draw across an MN Ink stroke to see **eraser**, then flip back.
+4. In a split study set, select **PDF** on MN Ink's toolbar to write on the document, or **Mind Map (脑图)** to write on the map. The grip at the end of the toolbar switches its position between the top and bottom of the selected pane.
+5. Open MN Ink's gear menu and enable **Tablet input**. Draw a light–firm–light line in one motion. When the bridge supplies samples, the readout shows **native** with the measured pressure range. Flip the pen and draw across an MN Ink stroke to see **eraser**, then flip back.
 
 Build the add-on and helper together. They share a random local pairing key kept under the git-ignored `dist/` directory. Rebuilding in the same checkout reuses the key. To use a different Mac, run the build there. If you replace one half of the pair, update the other half from the same build.
 

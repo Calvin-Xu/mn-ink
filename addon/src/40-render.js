@@ -80,8 +80,22 @@ function inkFindDoc(sc) {
   for (var i = 0; i < subs.length; i++) {
     if (inkClassName(subs[i]) === 'MbUIBookScrollView') { bsv = subs[i]; break; }
   }
-  if (!bsv || !bsv.subviews || !bsv.subviews.length) return null;
-  return { kind: 'doc', host: bv, scroll: bsv, canvas: bsv.subviews[0], dc: dc, md5: String(dc.docMd5) };
+  if (!bsv) return null;
+  var md5 = String(dc.docMd5);
+  var hosts = bsv.subviews || [], previous = INK_SURF.doc, canvas = null;
+  for (var j = 0; j < hosts.length; j++) {
+    var host = hosts[j];
+    if (host.hidden) continue;
+    // MN5 inserts a viewport-sized decoration before the scrolling content,
+    // and a transparent overlay of the same size as the content after it.
+    if ((host.subviews || []).some(function (v) { return inkClassName(v) === 'PDFPageScrollView' && !v.hidden; })) {
+      canvas = host;
+      break;
+    }
+    // Between page recycling passes keep only the previously verified host.
+    if (previous && previous.md5 === md5 && previous.root.superview === host) canvas = host;
+  }
+  return canvas ? { kind: 'doc', host: bv, scroll: bsv, canvas: canvas, dc: dc, md5: md5 } : null;
 }
 
 function inkFindViews(addon) {
@@ -329,33 +343,53 @@ function inkDocPlaces(ctx) {
   var pages = (ctx.canvas.subviews || []).filter(function (v) {
     return inkClassName(v) === 'PDFPageScrollView' && !v.hidden;
   }).sort(function (a, b) { return a.frame.y - b.frame.y; });
-  if (!pages.length) return cache.place;
+  if (!pages.length) {
+    cache.place = {};
+    cache.lastY = null;
+    return cache.place;
+  }
   var b = ctx.scroll.bounds;
   // currPageIndex lags while scrolling: only trust a layout seen twice in a row.
-  var stable = cache.lastY === b.y && cache.lastH === b.height;
+  var curr = ctx.dc.currPageIndex;
+  var sameIndex = cache.index === curr;
+  var stable = cache.lastY === b.y && cache.lastH === b.height && sameIndex;
   cache.lastY = b.y;
   cache.lastH = b.height;
-  if (!stable) return cache.place;
+  cache.index = curr;
   var mid = b.y + b.height / 2 - ctx.canvas.frame.y;
   var z = inkSurfView(ctx).z;
   mid = mid / z;
   var at = -1;
   for (var i = 0; i < pages.length; i++) {
     var f = pages[i].frame;
-    if (f.x > 1 || (i && f.y < pages[i - 1].frame.y + pages[i - 1].frame.height - 2)) return cache.place; // not a vertical scroll layout
+    if (f.width <= 0 || f.height <= 0 || (i && f.y < pages[i - 1].frame.y + pages[i - 1].frame.height - 2)) {
+      cache.place = {};
+      return cache.place; // Unsupported overlapping rows or two-page spread.
+    }
     if (f.y <= mid && f.y + f.height > mid) at = i;
   }
-  if (at < 0) return cache.place;
-  var curr = ctx.dc.currPageIndex;
+  if (!stable || at < 0 || !Number.isInteger(curr) || curr < at) {
+    // While scrolling, render only already identified pages that are still
+    // materialized at exactly the same position with the same dimensions.
+    var known = {}, previous = sameIndex ? cache.place : {};
+    for (var oldKey in previous) {
+      var old = previous[oldKey];
+      if (pages.some(function (page) {
+        var r = page.frame;
+        return r.x === old.x && r.y === old.y && r.width === old.w && r.height === old.h;
+      })) known[oldKey] = old;
+    }
+    cache.place = known;
+    return known;
+  }
+  var place = {};
   for (var j = 0; j < pages.length; j++) {
     var pf = pages[j].frame;
     var key = 'page:' + ctx.md5 + ':' + (curr + j - at);
-    for (var k in cache.place) {
-      if (k !== key && Math.abs(cache.place[k].y - pf.y) < 1) delete cache.place[k]; // contradicted
-    }
-    cache.place[key] = { x: pf.x, y: pf.y, s: pf.width / 1000, w: pf.width, h: pf.height };
+    place[key] = { x: pf.x, y: pf.y, s: pf.width / 1000, w: pf.width, h: pf.height };
   }
-  return cache.place;
+  cache.place = place;
+  return place;
 }
 
 // ---- attach / sync ----------------------------------------------------------------
@@ -491,16 +525,11 @@ function inkPickAnchor(frames, box) {
   return best;
 }
 
-// The page segment under a point (surface units), else the nearest one.
+// The materialized page segment under a point, in scrolling surface units.
 function inkPickPage(places, cx, cy) {
-  var best = null, bestD = Infinity;
   for (var key in places) {
     var p = places[key];
-    var d = cy < p.y ? p.y - cy : cy > p.y + p.h ? cy - (p.y + p.h) : 0;
-    if (d < bestD) {
-      bestD = d;
-      best = key;
-    }
+    if (cx >= p.x && cx < p.x + p.w && cy >= p.y && cy < p.y + p.h) return key;
   }
-  return best;
+  return null;
 }

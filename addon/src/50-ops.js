@@ -102,6 +102,10 @@ function inkMakeStroke(base, absPts, ctx, v, forceKey) {
   var key = forceKey && place[forceKey] ? forceKey : ctx.kind === 'map'
     ? inkPickAnchor(place, { x0: bx0, y0: by0, x1: bx1, y1: by1 })
     : inkPickPage(place, (bx0 + bx1) / 2, (by0 + by1) / 2);
+  if (!key && ctx.kind === 'doc') {
+    // A stroke can straddle a page gap. Use a page it actually touched.
+    for (var n = 0; n + 2 < absPts.length && !key; n += 3) key = inkPickPage(place, absPts[n], absPts[n + 1]);
+  }
   var p = key ? place[key] : null;
   if (ctx.kind === 'doc' && !p) return null;
   if (!p) p = { x: 0, y: 0, s: 1 };
@@ -209,7 +213,7 @@ function inkSplitStroke(s, o, e, reach, ctx) {
       var base = inkCopyStroke(s);
       base.id = inkNewId();
       base.w = w;
-      var piece = inkMakeStroke(base, flat, ctx, { z: (s.k || 1) / (o.s || 1) });
+      var piece = inkMakeStroke(base, flat, ctx, { z: (s.k || 1) / (o.s || 1) }, ctx.kind === 'doc' ? s.a : null);
       if (piece) {
         piece.closed = false;
         pieces.push(piece);
@@ -392,7 +396,9 @@ function inkMovePreview(views, dx, dy) {
 
 // Re-place a stroke after a transform of its absolute points.
 function inkTransformed(s, ctx, v, fn, wScale, forceKey) {
-  var o = inkOrigin(s) || { x: 0, y: 0, s: 1 };
+  var o = inkOrigin(s);
+  if (!o && ctx.kind === 'doc') return null;
+  if (!o) o = { x: 0, y: 0, s: 1 };
   var abs = [];
   inkTriples(s.pts).forEach(function (p) {
     var q = fn(p[0] * o.s + o.x, p[1] * o.s + o.y);
@@ -405,7 +411,13 @@ function inkTransformed(s, ctx, v, fn, wScale, forceKey) {
 }
 
 function inkReplaceSelection(news, olds, label) {
-  news = news.filter(Boolean);
+  if (news.some(function (s) { return !s; })) {
+    // If any destination is outside a mapped page, discard the visual
+    // preview together. The original strokes and their selection stay intact.
+    inkNoAnim(function () { olds.forEach(function (s) { inkUnrenderStroke(s.id); inkRenderStroke(s); }); });
+    inkCall('error', '所选笔迹需要位于可见页面内');
+    return;
+  }
   inkApply({ add: news, remove: olds });
   inkCommit(label);
   INK_SEL = { ids: news.map(function (s) { return s.id; }) };

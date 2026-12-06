@@ -126,3 +126,62 @@ test('old terse header is upgraded in place', () => {
 function Database_delete(w, id) {
   w.ctx.Database.sharedInstance().deleteBookNote(id);
 }
+
+test('a partial or silently failed notebook write retains dirty strokes and retries without duplicate groups', () => {
+  const w = makeWorld();
+  w.addBook('T');
+  const note = w.mkNote('T', { hidden: true, comments: [w.ctx.INK_HEADER_TEXT] });
+  const store = w.ctx.INK_STORE = { topicId: 'T', noteId: note.noteId, strokes: [stroke('one', 'C')],
+    byId: {}, dirty: { C: true }, file: false, sig: '' };
+  w.ctx.inkCommit();
+  const previous = note.comments[1].text;
+  store.strokes.push(stroke('two', 'C'));
+  store.dirty.C = true;
+  const append = note.appendTextComment, remove = note.removeCommentByIndex;
+  note.appendTextComment = () => {}; // a native call silently fails
+  assert.throws(() => w.ctx.inkCommit(), /pending/);
+  assert.equal(note.comments[1].text, previous);
+  assert.ok(store.dirty.C);
+
+  note.appendTextComment = append;
+  note.removeCommentByIndex = () => { throw Error('native write interrupted'); };
+  assert.throws(() => w.ctx.inkCommit(), /interrupted/);
+  assert.equal(note.comments.length, 3); // the new snapshot exists alongside the old one
+  assert.ok(store.dirty.C);
+  assert.equal(w.ctx.inkReloadIfChanged(), false);
+  assert.equal(store.strokes.length, 2);
+
+  note.removeCommentByIndex = remove;
+  w.ctx.inkCommit();
+  assert.equal(note.comments.length, 2);
+  assert.equal(w.ctx.inkParseGroups(note).map(s => s.id).join(','), 'one,two');
+  assert.equal(Object.keys(store.dirty).length, 0);
+});
+
+test('file fallback errors retain pending ink until an atomic write succeeds', () => {
+  const w = makeWorld();
+  w.addBook('T');
+  const store = w.ctx.INK_STORE = { topicId: 'T', noteId: null, strokes: [stroke('one', 'C')], byId: {},
+    dirty: { C: true }, file: false, sig: '' };
+  let folder = false, allowWrite = false, written = null;
+  w.ctx.NSFileManager.defaultManager = () => ({
+    fileExistsAtPath: () => folder,
+    createDirectoryAtPathWithIntermediateDirectoriesAttributes: () => false
+  });
+  w.ctx.NSData = { dataWithStringEncoding: json => ({
+    writeToFileAtomically: () => {
+      if (allowWrite) written = JSON.parse(JSON.parse(json).ink);
+      return allowWrite;
+    },
+  }) };
+  assert.throws(() => w.ctx.inkCommit(), /folder/);
+  assert.ok(store.dirty.C);
+  folder = true;
+  assert.throws(() => w.ctx.inkCommit(), /file/);
+  assert.ok(store.dirty.C);
+  allowWrite = true;
+  w.ctx.inkCommit();
+  assert.equal(store.file, true);
+  assert.equal(written.strokes[0].id, 'one');
+  assert.equal(Object.keys(store.dirty).length, 0);
+});

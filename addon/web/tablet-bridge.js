@@ -10,27 +10,45 @@
   var socket, retryTimer, deliveryTimer, state = 'offline', monitoring = true;
   var samples = [], pending = [], stroke = null, sequence = 0, usedSequence = 0;
   var maxWait = 20, downTolerance = 45, moveTolerance = 55;
-  var retryDelay = 500;
+  var retryDelay = 500, packetCount = 0, lastPacket = null;
   window.mnTabletBridgeState = function () {
     return state === 'connected' && !monitoring ? 'needs Input Monitoring' : state;
   };
+  window.mnTabletPacketStatus = function () {
+    if (!lastPacket) return '0 tablet packets';
+    return packetCount + ' packets · ' + (lastPacket.eraser ? 'eraser ' : 'tip ') +
+      lastPacket.pressure.toFixed(2);
+  };
 
   function epoch(event) {
-    // WebKit uses a DOMHighResTimeStamp relative to this page's time origin.
-    return event.timeStamp > 1e12 ? event.timeStamp : performance.timeOrigin + event.timeStamp;
+    if (event.timeStamp > 1e12) return event.timeStamp;
+    // Convert relative to the current wall clock, including after sleep or a
+    // clock adjustment since the document was created.
+    return Date.now() + (event.timeStamp - performance.now());
   }
 
-  function matchingDown(time) {
+  function freshContact(time) {
+    var latest = samples[samples.length - 1];
+    return latest && latest.contact && latest.sequence > usedSequence &&
+      Math.abs(latest.t - time) <= downTolerance ? latest : null;
+  }
+
+  function matchingDown(time, kind) {
     var best = null, distance = downTolerance;
     for (var i = samples.length - 1; i >= 0; i--) {
       var s = samples[i], delta = time - s.t;
       if (delta > downTolerance) break;
+      if (!s.contact && delta > 2) break; // that tip was already lifted
       if (s.phase === 'down' && s.contact && s.sequence > usedSequence && Math.abs(delta) <= distance) {
         best = s;
         distance = Math.abs(delta);
       }
     }
-    return best;
+    if (best || kind !== 'pen') return best;
+    // The driver and Catalyst may use different tip-down thresholds. Once
+    // WebKit itself identifies a pen, a *still-active*, unclaimed native
+    // stroke sampling at that same time is a match even if it began earlier.
+    return freshContact(time);
   }
 
   function contactAt(time, maxDistance) {
@@ -39,6 +57,7 @@
     for (var i = samples.length - 1; i >= 0; i--) {
       var s = samples[i], delta = time - s.t;
       if (s.sequence < stroke.start.sequence || delta > maxDistance) break;
+      if (s.sequence === stroke.start.sequence && !s.contact && delta >= 0) break;
       if (s.sequence === stroke.start.sequence && s.contact && Math.abs(delta) <= distance) {
         best = s;
         distance = Math.abs(delta);
@@ -48,9 +67,21 @@
   }
 
   window.mnTabletSampleForEvent = function (event) {
-    if (!stroke || stroke.pointer !== event.pointerId || event.pointerType !== 'mouse') return null;
+    if (!stroke || stroke.pointer !== event.pointerId || stroke.kind !== event.pointerType) return null;
     if (event.type === 'pointerdown') return stroke.start;
-    return contactAt(epoch(event), moveTolerance);
+    var time = epoch(event);
+    if (!stroke.start && stroke.kind === 'pen' && event.type === 'pointermove' && event.buttons) {
+      var latest = freshContact(time);
+      if (latest && latest.t >= stroke.time - downTolerance) {
+        stroke.start = latest;
+        usedSequence = latest.sequence;
+      }
+    }
+    return contactAt(time, moveTolerance);
+  };
+  window.mnTabletContactAtEvent = function (event) {
+    return !!(stroke && stroke.pointer === event.pointerId && stroke.kind === event.pointerType &&
+      contactAt(epoch(event), 8));
   };
 
   function drain(force) {
@@ -59,11 +90,11 @@
       var item = pending[0], e = item.event, t = epoch(e);
       var canWait = !force && state === 'connected' && performance.now() < item.deadline;
       if (e.type === 'pointerdown') {
-        var start = matchingDown(t);
+        var start = matchingDown(t, e.pointerType);
         if (!start && canWait) break;
         if (start) usedSequence = start.sequence;
-        stroke = { pointer: e.pointerId, start: start };
-      } else if (e.type === 'pointermove' && stroke && stroke.start && e.buttons &&
+        stroke = { pointer: e.pointerId, kind: e.pointerType, time: t, start: start };
+      } else if (e.type === 'pointermove' && stroke && stroke.start &&
                  canWait && !contactAt(t, 4)) {
         // Let a pressure packet travelling on the socket catch up to this DOM move.
         break;
@@ -79,7 +110,13 @@
   }
 
   window.mnTabletDispatchEvent = function (event, deliver) {
-    if (state !== 'connected' || !monitoring || event.pointerType !== 'mouse') { deliver(); return; }
+    // A Catalyst drawing view can call the same physical input a pen, touch,
+    // or mouse. A second finger must never take ownership of a tablet contact.
+    if (state !== 'connected' || !monitoring ||
+        (event.pointerType === 'touch' && (!event.isPrimary || (stroke && stroke.pointer !== event.pointerId)))) {
+      deliver(); return;
+    }
+    if (event.type !== 'pointerdown' && stroke && event.pointerId !== stroke.pointer) { deliver(); return; }
     if (event.type === 'pointermove' && !stroke && !pending.length) { deliver(); return; }
     pending.push({event: event, deliver: deliver, deadline: performance.now() + maxWait});
     drain(false);
@@ -122,8 +159,18 @@
           !Number.isFinite(data.pressure) || data.pressure < 0 || data.pressure > 1) return;
       if (data.phase === 'down') sequence++;
       data.sequence = sequence;
+      packetCount++;
+      lastPacket = data;
       samples.push(data);
       if (samples.length > 160) samples.splice(0, 32);
+      // A down can reach the socket after the short preview deadline. Bind it
+      // to that same live DOM down, even after fallback drawing has started.
+      // Never use a hover, a previous stroke, or an arbitrary midstroke move.
+      if (data.phase === 'down' && stroke && !stroke.start &&
+          data.contact && data.sequence > usedSequence && Math.abs(data.t - stroke.time) <= downTolerance) {
+        stroke.start = data;
+        usedSequence = data.sequence;
+      }
       drain(false);
     };
     peer.onerror = function () { peer.close(); };

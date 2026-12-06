@@ -65,6 +65,7 @@ const harness = `<script>
   function tapEl(el) {
     el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse' }));
     el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'mouse' }));
+    el.click();
   }
   function toolBtn(key) { return document.querySelector('#bar [data-key="' + key + '"]'); }
   var steps = [];
@@ -91,6 +92,25 @@ const harness = `<script>
     return;
   }
   // 1. plain pen stroke with pressure
+  // In a narrow MN5 pane the tool strip scrolls horizontally; Done and the
+  // placement grip remain reachable, and open menus clear both native edges.
+  later(50, function () {
+    ink.toolbarInsets({ top: 120, bottom: 112 });
+    bar.style.maxWidth = '420px';
+    var strip = bar.querySelector('.barTools'), done = bar.querySelector('.done');
+    strip.scrollLeft = strip.scrollWidth;
+    toolBtn('settings').click();
+    var rect = bar.getBoundingClientRect(), menu = popover.node.getBoundingClientRect();
+    out.bottomLayout = rect.bottom === H - 112 && menu.bottom <= rect.top - 9 && menu.top >= 120 &&
+      done.getBoundingClientRect().right <= rect.right && strip.scrollWidth > strip.clientWidth;
+    tapEl(bar.querySelector('.grip'));
+    toolBtn('settings').click();
+    rect = bar.getBoundingClientRect(); menu = popover.node.getBoundingClientRect();
+    out.topLayout = rect.top === 120 && menu.top >= rect.bottom + 9 && menu.bottom <= H - 112;
+    tapEl(bar.querySelector('.grip'));
+    bar.style.maxWidth = ''; bar.querySelector('.barTools').scrollLeft = 0;
+    ink.toolbarInsets(null);
+  });
   later(50, function () { stroke([[300, 300], [320, 310], [340, 330], [360, 320], [380, 300], [400, 310]]); });
   // 2. user's √ (auto-tidied)
   later(50, function () { stroke(RAD[1].map(function (p) { return [p[0] + 200, p[1] - 100]; })); });
@@ -224,8 +244,8 @@ const harness = `<script>
     function line(kind, invButton, mask) {
       [[110, 'pointerdown'], [140, 'pointermove'], [190, 'pointermove'], [190, 'pointerup']].forEach(function (point) {
         cv.dispatchEvent(new PointerEvent(point[1], {
-          pointerId: 82, pointerType: kind, clientX: point[0], clientY: 280,
-          pressure: kind === 'mouse' ? 0.5 : (point[0] - 100) / 100,
+          pointerId: 82, pointerType: kind, isPrimary: true, clientX: point[0], clientY: 280,
+          pressure: kind === 'mouse' ? 0.5 : phase === 'dom' ? (point[0] - 100) / 100 : 0.07,
           button: point[1] === 'pointermove' ? -1 : invButton,
           buttons: point[1] === 'pointerup' ? 0 : mask, bubbles: true
         }));
@@ -239,8 +259,13 @@ const harness = `<script>
     phase = 'native';
     line('mouse', 0, 1);
     out.tabletReadout = tabletReadout.textContent;
+    line('pen', 0, 1); // Catalyst reports a pen with its own pressure scale
+    out.catalystReadout = tabletReadout.textContent;
+    line('touch', 0, 1);
     phase = 'inverted';
     line('mouse', 0, 1);
+    line('pen', 0, 1); // physical eraser still reports a normal tip in WebKit
+    line('touch', 0, 1);
     phase = 'late';
     line('mouse', 0, 1);
     phase = 'hover'; // stale native hover must not turn a mouse into an eraser
@@ -358,13 +383,18 @@ if (shot) {
   const result = JSON.parse(txt);
   assert.deepEqual(result.errors, []);
   if (scenario === 'full') {
+    assert.equal(result.bottomLayout, true);
+    assert.equal(result.topLayout, true);
     assert.equal(result.afterInvert, 'pen1');
-    assert.equal(result.tabletErases, 4);
+    assert.equal(result.tabletErases, 6);
     assert.equal(result.cancelErases, 5);
     assert.equal(result.eraseFurthest, 240);
     assert.deepEqual(result.cancelStrokes, [true]);
     assert.match(result.tabletReadout, /Web mouse 0\.50 · native 0\.10–0\.90/);
+    assert.match(result.catalystReadout, /Web pen 0\.07 · native 0\.10–0\.90/);
     assert.deepEqual(result.tabletStrokes, [
+      { sim: false, p: [0.19, 0.64, 0.99] },
+      { sim: false, p: [0.19, 0.64, 0.99] },
       { sim: false, p: [0.19, 0.64, 0.99] },
       { sim: false, p: [0.19, 0.64, 0.99] },
       { sim: true, p: [0.5, 0.5, 0.5] },

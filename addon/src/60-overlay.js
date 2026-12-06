@@ -53,8 +53,9 @@ function inkOpenOverlay(addon, wanted) {
   var delegate = MNInkWebBridge.new();
   web.delegate = delegate;
   ctx.host.superview.insertSubviewAboveSubview(web, ctx.host);
-  INK_UI = { web: web, delegate: delegate, addon: addon, lastSeq: 0, surface: surface };
   var macHost = Application.sharedInstance().osType === 2;
+  INK_UI = { web: web, delegate: delegate, addon: addon, lastSeq: 0, surface: surface,
+    macCapsule: macHost && parseInt(inkApp().appVersion, 10) >= 5 };
   web.loadHTMLStringBaseURL(INK_PAGE_HTML.replace('/*@@TABLET_HOST@@*/ true', String(macHost)), null);
   inkGuardMNPen(addon);
   inkRefreshButton(addon);
@@ -111,6 +112,29 @@ function inkLayoutOverlay(addon) {
     return;
   }
   INK_UI.web.frame = views.active.host.frame;
+  if (INK_UI.macCapsule) {
+    var insets = inkToolbarInsets(INK_UI.web);
+    if (!INK_UI.insets || INK_UI.insets.top !== insets.top || INK_UI.insets.bottom !== insets.bottom) {
+      INK_UI.insets = insets;
+      inkCall('toolbarInsets', insets);
+    }
+  }
+}
+
+// MN5's floating header and tool capsule, including their grab handles, occupy
+// about 105 points at the top and 100 at the bottom of the Mac study window.
+// A split or embedded drawing pane may already clear either row.
+// Only move the controls; all ink still uses the full-size host coordinate space.
+function inkToolbarInsets(web) {
+  var top = 120, bottom = 112, win = web.window;
+  if (win && web.convertRectToView) {
+    var pane = web.convertRectToView(web.bounds, win), bounds = win.bounds;
+    if (pane && bounds) {
+      top -= Math.max(0, pane.y - bounds.y);
+      bottom -= Math.max(0, (bounds.y + bounds.height) - (pane.y + pane.height));
+    }
+  }
+  return { top: Math.max(12, Math.ceil(top)), bottom: Math.max(16, Math.ceil(bottom)) };
 }
 
 function inkJs(code) {
@@ -186,7 +210,7 @@ function inkHandleMsg(views, m) {
         prefs: inkLoadPrefs(), view: inkViewInfo(views), state: inkHistoryState(), nodes: inkSnapNodes(views),
         surface: INK_UI.surface, surfaces: { map: !!views.map, doc: !!views.doc }, clip: !!(INK_CLIP && INK_CLIP.length),
         storage: INK_STORE && INK_STORE.file ? 'file' : 'notebook', version: INK_VERSION, layers: inkLayersInfo(),
-        cards: cards
+        cards: cards, toolbarInsets: INK_UI.macCapsule ? inkToolbarInsets(INK_UI.web) : null
       });
       break;
     }

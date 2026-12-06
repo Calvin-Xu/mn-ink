@@ -336,55 +336,79 @@ function inkCommit(label) {
   if (!store || !Object.keys(store.dirty).length) return;
   var note = store.file ? null : inkStorageNote(); // may mark every group dirty
   if (!note) {
-    store.dirty = {};
     inkSaveFile();
+    store.file = true;
+    store.dirty = {};
     return;
   }
   var keys = Object.keys(store.dirty);
-  store.dirty = {};
   var groups = {};
   keys.forEach(function (k) { groups[k] = []; });
   store.strokes.forEach(function (s) {
     var k = inkGroupKeyOf(s);
     if (groups[k]) groups[k].push(inkCleanStroke(s));
   });
-  UndoManager.sharedInstance().undoGrouping('MN Ink: ' + (label || '书写'), store.topicId, function () {
-    var c = note.comments || [];
-    var remove = [];
+  var records = {};
+  keys.forEach(function (k) {
+    records[k] = groups[k].length ? 'mnink:v1:' + k + '\n' + JSON.stringify({ strokes: groups[k] }) : null;
+  });
+  function changesTo(c) {
+    var remove = [], retained = {};
     for (var i = c.length - 1; i >= 0; i--) {
       var t = String(c[i].text || '');
       if (t.indexOf('mnink:v1:') !== 0) continue;
       var key = t.slice(9, t.indexOf('\n'));
-      if (groups[key]) remove.push(i);
+      if (!groups[key]) continue;
+      if (!retained[key] && t === records[key]) retained[key] = true;
+      else remove.push(i);
     }
-    remove.forEach(function (i) { note.removeCommentByIndex(i); });
-    keys.forEach(function (k) {
-      if (groups[k].length) note.appendTextComment('mnink:v1:' + k + '\n' + JSON.stringify({ strokes: groups[k] }));
-    });
+    return { add: keys.filter(function (k) { return records[k] && !retained[k]; }), remove: remove };
+  }
+  var failed = 'Could not save ink to the notebook. Edits are still pending.';
+  UndoManager.sharedInstance().undoGrouping('MN Ink: ' + (label || '书写'), store.topicId, function () {
+    // Add and confirm replacements before deleting preceding snapshots. A
+    // retry can reuse any valid record already appended by a partial write.
+    var changes = changesTo(note.comments || []);
+    if (changes.add.length) {
+      changes.add.forEach(function (k) { note.appendTextComment(records[k]); });
+      changes = changesTo(note.comments || []);
+      if (changes.add.length) throw new Error(failed);
+    }
+    changes.remove.forEach(function (i) { note.removeCommentByIndex(i); });
   });
+  // These host methods return void, and an exception inside the native
+  // undo block need not propagate to the caller. Check what was persisted.
+  var saved = inkDb().getNoteById(store.noteId);
+  var remaining = changesTo(saved && saved.comments || []);
+  if (!saved || remaining.add.length || remaining.remove.length) throw new Error(failed);
   try {
     inkDb().setNotebookSyncDirty(store.topicId);
   } catch (e) {}
-  store.sig = inkNoteSig(inkDb().getNoteById(store.noteId));
+  store.sig = inkNoteSig(saved);
+  keys.forEach(function (k) { delete store.dirty[k]; });
 }
 
 function inkSaveFile() {
   var store = INK_STORE;
   var fm = NSFileManager.defaultManager();
-  if (!fm.fileExistsAtPath(inkDir())) fm.createDirectoryAtPathWithIntermediateDirectoriesAttributes(inkDir(), true, null);
+  if (!fm.fileExistsAtPath(inkDir()) && !fm.createDirectoryAtPathWithIntermediateDirectoriesAttributes(inkDir(), true, null)) {
+    throw new Error('Could not create the local ink folder. Edits are still pending.');
+  }
   var json = JSON.stringify({ v: 1, ink: JSON.stringify({ strokes: store.strokes.map(function (s) {
     var c = inkCleanStroke(s);
     c.a = s.a;
     return c;
   }) }) });
-  NSData.dataWithStringEncoding(json, 4).writeToFileAtomically(inkFile(store.topicId), true);
+  if (!NSData.dataWithStringEncoding(json, 4).writeToFileAtomically(inkFile(store.topicId), true)) {
+    throw new Error('Could not save the local ink file. Edits are still pending.');
+  }
 }
 
 // Re-read the notebook when its storage changed behind our back
 // (MarginNote undo / redo, iCloud sync). Returns true when it reloaded.
 function inkReloadIfChanged() {
   var store = INK_STORE;
-  if (!store || store.file || !store.noteId) return false;
+  if (!store || store.file || !store.noteId || Object.keys(store.dirty).length) return false;
   var note = inkDb().getNoteById(store.noteId);
   if (!note) return false;
   var sig = inkNoteSig(note);

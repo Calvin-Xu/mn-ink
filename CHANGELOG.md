@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.4 — 2026-12-06 · macOS tablet fork
+
+- Fountain Pen and other pressure brushes use the tablet's native pressure when MarginNote 5 identifies the stylus as a pen. Flipping the stylus temporarily activates the rear eraser.
+- PDF strokes anchor to the visible page in MarginNote 5's split reader and survive pen-up. Edits stay queued if writing to the notebook or local storage fails.
+- Both toolbar positions leave room for MarginNote 5's own controls in the PDF pane.
+
 ## v0.5.1 — 2026-10-14
 
 - **Fix: fingers did nothing on iPad in v0.5.0.** The palm-size limit was far too small (iPad WebKit reports twice the touch radius, so ordinary fingers looked like palms), and a hovering Pencil counted as writing. Only very large contacts count as a palm now, and only a Pencil touching the screen blocks fingers.
