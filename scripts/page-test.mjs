@@ -315,7 +315,17 @@ const harness = `<script>
     prefs.eraserMarkerOnly = prefs.eraserReturn = true;
     out.toolbarEraseStart = __sent.length;
   });
-  later(30, function () { ev('pointerdown', 300, 280); ev('pointerup', 330, 340); });
+  later(30, function () {
+    ev('pointerdown', 300, 280);
+    ev('pointermove', 314, 312);
+  });
+  later(80, function () {
+    var live = __sent.slice(out.toolbarEraseStart);
+    out.toolbarErasedDuringContact = live.some(function (m) {
+      return m.t === 'erase' && !m.first && m.pts.slice(-2).join(',') === '314,312';
+    }) && !live.some(function (m) { return m.t === 'eraseEnd'; });
+    ev('pointerup', 330, 340);
+  });
   // 6. lasso → single shape → drag node 1
   later(50, function () {
     var msgs = __sent.slice(out.toolbarEraseStart), segments = msgs.filter(function (m) { return m.t === 'erase'; });
@@ -856,6 +866,7 @@ if (shot) {
     assert.equal(result.afterInvert, 'pen1');
     assert.equal(result.tabletErases, 6);
     assert.equal(result.toolbarErased, true);
+    assert.equal(result.toolbarErasedDuringContact, true);
     assert.equal(result.rearGroups, true);
     assert.equal(result.cancelErases, 6);
     assert.deepEqual(result.rearCancelled, [true,true,true,true,false,false]);

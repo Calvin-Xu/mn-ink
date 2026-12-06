@@ -538,7 +538,7 @@ function inkDispatchBatch(ui, data) {
     var views = onlyView ? inkFindViews(INK_UI.addon) : inkSync(INK_UI.addon);
     if (!views || views.topicId !== ui.topicId || !views.active ||
         views.active.host !== ui.host || views.active.md5 !== ui.md5) {
-      ui.nativeEraserGesture = null;
+      if (ui.nativeEraserGesture) inkCancelNativeEraser(ui);
       inkLayoutOverlay(ui.addon);
       return;
     }
@@ -678,7 +678,7 @@ function inkHandleMsg(views, m) {
     case 'nativeStrokeCapability':
       INK_UI.nativeStrokeCapability = m.enabled === true && INK_UI.macHost;
       INK_UI.nativeEraseCapability = INK_UI.nativeStrokeCapability && m.nativeErase === true;
-      if (!INK_UI.nativeEraseCapability) INK_UI.nativeEraserGesture = null;
+      if (!INK_UI.nativeEraseCapability && INK_UI.nativeEraserGesture) inkCancelNativeEraser(INK_UI);
       if (INK_UI.nativeStrokeCapability) {
         INK_UI.bridgeConnectedThisSession = true;
         if (INK_UI.nativeBridgeBuild) inkRememberNativeBridge();
@@ -713,6 +713,9 @@ function inkHandleMsg(views, m) {
       break;
     }
     case 'layer': {
+      if (m.op === 'add' || m.op === 'activate' || m.id === 'default' && (m.op === 'toggle' || m.op === 'delete')) {
+        inkEachPage(function (p) { if (p.nativeEraserGesture) inkCancelNativeEraser(p); });
+      }
       var lerr = inkLayerOp(INK_UI.addon, m);
       if (lerr) inkCall('error', lerr);
       views = inkFindViews(INK_UI.addon) || views;
@@ -810,14 +813,15 @@ function inkHandleMsg(views, m) {
     case 'erase':
       if (views.active.kind === 'doc') {
         if (m.first) {
-          INK_UI.pdfEraserContact = INK_UI.nativeEraserGesture = null;
+          if (INK_UI.nativeEraserGesture) inkCancelNativeEraser(INK_UI);
           INK_UI.pdfEraserContact = inkPDFContact(views.active, m.g, m.pts[0], m.pts[1], INK_UI.nativeEraseCapability);
         }
         var contact = INK_UI.pdfEraserContact;
         if (!contact) break;
         pdfPage = inkPDFGesturePage(views.active, contact, m.g, m.pts, 2, m.r);
         if (pdfPage.error) {
-          INK_UI.pdfEraserContact = INK_UI.nativeEraserGesture = null;
+          INK_UI.pdfEraserContact = null;
+          if (INK_UI.nativeEraserGesture) inkCancelNativeEraser(INK_UI);
           inkCall('error', pdfPage.error);
           break;
         }
@@ -825,12 +829,20 @@ function inkHandleMsg(views, m) {
       inkCollectNativeEraser(INK_UI, views, m, pdfPage);
       inkErase(views, m, pdfPage);
       break;
-    case 'eraseEnd':
+    case 'eraseEnd': {
       INK_UI.pdfEraserContact = null;
+      var endingErase = INK_UI.nativeEraserGesture;
+      var generation = INK_STORE && (INK_STORE.historyGeneration || 0);
       inkCommit('擦除');
+      // The same sweep can remove older add-on ink. Its own notebook undo
+      // group may advance the generation while the final native batch drains.
+      if (endingErase && !m.cancelled && endingErase.gestureId === m.g && endingErase.rear === m.rear &&
+          INK_STORE && endingErase.historyGeneration === generation)
+        endingErase.historyGeneration = INK_STORE.historyGeneration || 0;
       inkEndNativeEraser(INK_UI, views, m);
       inkPushState(views, { nodes: true });
       break;
+    }
     case 'lasso':
       inkCall('lassoResult', inkLasso(views, m));
       inkUpdateToolbarContext();

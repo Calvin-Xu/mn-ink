@@ -284,7 +284,17 @@ private enum WebKitStrokeTest {
         try proximity(.pen, entering: false)
         try proximity(.eraser, entering: true)
         let beforeErase = host.messages.count
-        try stroke(x: 410, y: 238, deliverDOM: false)
+        try send(.leftMouseDown, x: 410, y: 238, pressure: 0.12, deliverDOM: false)
+        try send(.leftMouseDragged, x: 450, y: 246, pressure: 0.56, deliverDOM: false)
+        try wait(until: { host.messages.dropFirst(beforeErase).contains { msg in
+            guard msg["t"] as? String == "erase", msg["rear"] as? Bool == true,
+                  msg["first"] as? Bool == false, let path = msg["pts"] as? [Double] else { return false }
+            return path.suffix(2).elementsEqual([450, 246])
+        } }, for: "rear eraser drag reaching the host while still in contact")
+        guard !host.messages.dropFirst(beforeErase).contains(where: { $0["t"] as? String == "eraseEnd" }) else {
+            throw Failure("The held eraser gesture ended before stylus lift")
+        }
+        try send(.leftMouseUp, x: 450, y: 246, pressure: 0, deliverDOM: false)
         try wait(until: { host.messages.dropFirst(beforeErase).contains { $0["t"] as? String == "eraseEnd" } },
                  for: "native-only eraser lift")
         let replay = host.messages.dropFirst(beforeErase)

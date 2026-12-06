@@ -226,6 +226,9 @@ test('native erase waits for its own capability, validates the path and retires 
   assert.deepEqual(replies.at(-1), {id:'rear',op:'unchanged'});
   assert.deepEqual(changes, [[true,false],[true,true]]);
   assert.equal(sent.length, 1);
+  start('cold');
+  message({mapTransfer:{id:sent.at(-1).mapTransfer.id, op:'unchanged', size:640, revision:'verified-base'}});
+  assert.deepEqual(replies.at(-1), {id:'cold', op:'unchanged', size:640, revision:'verified-base'});
 });
 
 for (const kind of ['pen', 'mouse', 'touch']) {

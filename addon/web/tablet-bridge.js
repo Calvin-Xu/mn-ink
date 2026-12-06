@@ -142,6 +142,11 @@
     if (wire.op === 'error') { failMapJob(String(wire.error || '原生笔迹传输失败').slice(0, 256)); return; }
     var reply = { id: mapJob.id, op: wire.op };
     if (wire.op === 'unchanged' && mapJob.erase) {
+      if (Number.isSafeInteger(wire.size) && wire.size > 0 &&
+          typeof wire.revision === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(wire.revision)) {
+        reply.size = wire.size;
+        reply.revision = wire.revision;
+      }
       window.mnInkMapReply(reply);
       finishMapJob();
       return;

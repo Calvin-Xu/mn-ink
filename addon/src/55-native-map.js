@@ -100,12 +100,20 @@ function inkQueueNativeErase(ui, job) {
   return true;
 }
 
-function inkFinishUnchangedErase(ui, job) {
+function inkFinishUnchangedErase(ui, job, msg) {
   if (!job.eraser || !inkActiveNativeJob(ui, job)) return;
   var stream = job.stream;
   if (stream && stream.timer) stream.timer.invalidate();
   job.stream = null;
-  inkEndNativeMerge(ui, job);
+  var live = inkFindViews(ui.addon);
+  // Newer helpers retain the drawing that produced a miss. Reuse the token
+  // only if it still describes precisely the drawing on this mounted canvas.
+  if (msg && typeof msg.revision === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(msg.revision) &&
+      Number.isSafeInteger(msg.size) && msg.size > 0 && msg.size === stream.baseSize &&
+      inkNativeJobMatches(ui, job, live) && job.original.containsObject(inkGetNativeDrawing(job.canvas))) {
+    ui.nativeRevision = {token:msg.revision, canvas:job.canvas, drawing:job.original, size:msg.size};
+  }
+  inkFinishNativeBatch(ui, job);
 }
 
 function inkBindNativeJob(job, ctx) {
@@ -284,15 +292,23 @@ function inkDrainNativeStrokes(ui) {
   ui.nativeCanvasTimer = null;
   if (ui.nativeRetryTimer) ui.nativeRetryTimer.invalidate();
   ui.nativeRetryTimer = null;
-  if (ui.nativeInFlight) inkCloseMapStream(ui, ui.nativeInFlight, false);
+  var inFlight = ui.nativeInFlight;
   ui.nativeRevision = null;
+  ui.nativeEraserGesture = null;
   ui.nativeStrokes = Object.create(null);
   ui.nativeInFlight = null;
   ui.nativeOrder = [];
+  if (inFlight) inkCloseMapStream(ui, inFlight, false);
   Object.keys(jobs).forEach(function (id) {
     var job = jobs[id];
     try {
-      if (!job.submitted) inkFallbackNativeStroke(ui, job, 'The handwriting surface closed before the stroke was saved.');
+      if (job.liveEraser) {
+        job.eraseCancelled = true;
+        // A setter may synchronously detach its pane. Wait for its readback
+        // before deciding whether the last confirmed erase can be restored.
+        if (!job.applyingErase) inkFinalizeLiveErase(ui, job, false);
+      }
+      else if (!job.submitted) inkFallbackNativeStroke(ui, job, 'The handwriting surface closed before the stroke was saved.');
     } finally { inkSettleStrokePreview(job); }
   });
 }
@@ -359,9 +375,26 @@ function inkWaitForBridge(ui, job) {
 function inkStartNativeMerge(ui) {
   if (INK_PANES[ui.surface] !== ui || ui.nativeInFlight || !ui.nativeOrder || !ui.nativeOrder.length) return;
   var id = ui.nativeOrder[0], job = ui.nativeStrokes[id];
-  if (!job || job.preparing || job.retryPending) return;
+  if (!job || job.preparing || job.retryPending || job.finalizingErase) return;
   try {
+    if (job.liveEraser) {
+      if (job.eraseCancelled) { inkEndNativeMerge(ui, job); return; }
+      if (!job.erasePending.length) {
+        if (job.eraseLifted) inkEndNativeMerge(ui, job, true);
+        return;
+      }
+      ui.nativeInFlight = job;
+      // Include the last sent point to sweep the entire segment between
+      // packets. After a slow transfer, one batch covers every new sample.
+      var points = job.erasePending;
+      job.erasePending = [];
+      if (job.eraseEndpoint) points.unshift(job.eraseEndpoint[0], job.eraseEndpoint[1]);
+      job.eraseEndpoint = points.slice(-2);
+      job.eraser.pts = points;
+    }
     var live = inkFindViews(ui.addon);
+    if (job.liveEraser && !inkEraserStillOnTarget(ui, job, live))
+      throw new Error('The native eraser target changed.');
     if (!job.canvas) {
       if (job.setupError) throw new Error(job.setupError);
       var ctx = live && live[ui.surface];
@@ -413,6 +446,7 @@ function inkStartNativeMerge(ui) {
     if (!original) throw new Error('The native drawing is unavailable.');
     if (job.eraser && (!ui.nativeEraseCapability || !job.contactDrawing.containsObject(original)))
       throw new Error('The native drawing changed after eraser contact.');
+    if (!inkActiveNativeJob(ui, job)) return;
     job.liveDrawing = original;
     job.original = NSSet.setWithObject(original);
     inkOpenMapStream(ui, job);
@@ -432,8 +466,32 @@ function inkSettleStrokePreview(job) {
   }
 }
 
-function inkEndNativeMerge(ui, job) {
+function inkFinishNativeBatch(ui, job) {
+  if (!job.liveEraser) { inkEndNativeMerge(ui, job); return; }
   if (!inkActiveNativeJob(ui, job)) return;
+  ui.nativeInFlight = null;
+  job.original = job.liveDrawing = null;
+  job.submitted = false;
+  job.retries++; // A late reply for this sweep cannot match the next sweep.
+  inkStartNativeMerge(ui);
+}
+
+function inkFinalizeLiveErase(ui, job, complete) {
+  if (ui.nativeEraserGesture === job) ui.nativeEraserGesture = null;
+  job.finalizingErase = true;
+  try {
+    if (inkFinishLiveEraseHistory(ui, job, !complete, inkFindViews(ui.addon)) || complete) return;
+    inkHud(ui.addon, 'Eraser interrupted. The handwriting layer changed before the earlier erasures could be restored.', 5);
+  } catch (e) { inkLog('Finishing native erasure: ' + e); }
+}
+
+function inkEndNativeMerge(ui, job, complete) {
+  if (!inkActiveNativeJob(ui, job)) return;
+  if (job.liveEraser) {
+    if (job.finalizingErase) return;
+    inkFinalizeLiveErase(ui, job, complete === true);
+    if (!inkActiveNativeJob(ui, job)) return;
+  }
   ui.nativeInFlight = null;
   delete ui.nativeStrokes[job.stroke.id];
   ui.nativeOrder.shift();
@@ -460,7 +518,7 @@ function inkApplyMergedMap(ui, job, stream) {
   var fresh, sameTarget, current;
   try {
     fresh = inkFindViews(ui.addon);
-    sameTarget = inkNativeJobMatches(ui, job, fresh);
+    sameTarget = job.liveEraser ? !job.eraseCancelled && inkEraserStillOnTarget(ui, job, fresh) : inkNativeJobMatches(ui, job, fresh);
     current = sameTarget && inkGetNativeDrawing(job.canvas);
   } catch (e) {
     if (!job.eraser && inkActiveNativeJob(ui, job) && job.stream === stream)
@@ -483,6 +541,7 @@ function inkApplyMergedMap(ui, job, stream) {
     return;
   }
   job.submitted = true;
+  if (job.liveEraser) job.applyingErase = true;
   job.canvas.performSelectorWithObject('setDrawing:', next);
   var after = inkGetNativeDrawing(job.canvas);
   if (!after || !expected.containsObject(after)) {
@@ -498,17 +557,27 @@ function inkApplyMergedMap(ui, job, stream) {
       inkUnrenderStroke(job.stroke.id);
       inkWriteNativeBackup(ui.topicId, job.stroke, null);
     }
-    // Eraser contact may follow a pen-up before that stroke reaches the host.
-    // Advance only through edits we personally confirmed on this canvas.
-    function advance(erase) {
-      if (erase && erase.canvas === job.canvas &&
-          (erase.docTarget && erase.docTarget.writingTarget) === (job.docTarget && job.docTarget.writingTarget) &&
-          erase.contactDrawing && erase.contactDrawing.containsObject(current))
-        erase.contactDrawing = expected;
-    }
-    Object.keys(ui.nativeStrokes || {}).forEach(function (id) { advance(ui.nativeStrokes[id]); });
-    advance(ui.nativeEraserGesture);
-    inkRememberNativeEdit(ui, job, current, next, stream.baseSize, resultSize, fresh);
+    inkAdvanceNativeErasers(ui, job, current, expected);
+    if (job.liveEraser) inkRememberLiveErase(job, current, next, stream.baseSize, resultSize);
+    else inkRememberNativeEdit(ui, job, current, next, stream.baseSize, resultSize, fresh);
     ui.nativeSaveError = null;
-  } finally { inkEndNativeMerge(ui, job); }
+  } finally {
+    job.applyingErase = false;
+    if (job.liveEraser && job.eraseCancelled && !inkActiveNativeJob(ui, job))
+      inkFinalizeLiveErase(ui, job, false);
+    else inkFinishNativeBatch(ui, job);
+  }
+}
+
+// Advance a queued or still-contacting eraser only through an edit we
+// personally confirmed on the same canvas and handwriting layer.
+function inkAdvanceNativeErasers(ui, job, previous, expected) {
+  function advance(erase) {
+    if (erase && erase.canvas === job.canvas &&
+        (erase.docTarget && erase.docTarget.writingTarget) === (job.docTarget && job.docTarget.writingTarget) &&
+        erase.contactDrawing && erase.contactDrawing.containsObject(previous))
+      erase.contactDrawing = expected;
+  }
+  Object.keys(ui.nativeStrokes || {}).forEach(function (id) { advance(ui.nativeStrokes[id]); });
+  advance(ui.nativeEraserGesture);
 }

@@ -580,9 +580,21 @@ import PencilKit
             let crossing = [625125.0, 625990, 625125, 626015]
             try await send(erase("miss-map", at: [1, 1], revision: secondRevision), to: paired)
             let miss = try await reply(paired, "miss-map")
-            check(miss["op"] as? String == "unchanged" && miss["revision"] == nil, "Eraser miss requested a setter or revision")
+            check(miss["op"] as? String == "unchanged" && miss["revision"] as? String == secondRevision,
+                  "A miss on a cached drawing must retain its revision without requesting a setter")
+            let base = second.dataRepresentation()
+            let coldID = "cold-erase-miss"
+            try await send(erase(coldID, at: [1, 1], revision: "expired"), to: paired)
+            let need = try await reply(paired, coldID)
+            check(need["op"] as? String == "needBase" && base.count < NativeMapTransfer.chunkSize,
+                  "A cold drag must start from the current canvas")
+            try await send(["id":coldID, "op":"base", "size":base.count, "encoding":"pencilKit", "index":0,
+                            "data":base.base64EncodedString()], to: paired)
+            let unchanged = try await reply(paired, coldID)
+            guard unchanged["op"] as? String == "unchanged", unchanged["size"] as? Int == base.count,
+                  let dragRevision = unchanged["revision"] as? String else { fatalError("Miss dropped the uploaded base") }
             let (cleared, mapRevision) = try await transfer("hit-map", nil,
-                command: erase("hit-map", at: crossing, revision: secondRevision))
+                command: erase("hit-map", at: crossing, revision: dragRevision))
             check(cleared.strokes.isEmpty, "Whole eraser did not remove both crossing native strokes")
 
             // The PDF peer must send its own base even when it presents a live

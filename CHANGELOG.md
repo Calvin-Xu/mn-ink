@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.22 — 2026-12-06 · macOS tablet fork
+
+- Erase native handwriting as the toolbar eraser or the stylus’s rear tip moves across the PDF or mind map. A single native sweep is one Undo step, including partial and marker-only erasing.
+- Show the last bit of eraser movement when the pen pauses before lift. Moving across blank space can reuse the current drawing without uploading it again.
+
 ## v0.5.21 — 2026-12-06 · macOS tablet fork
 
 - See PencilKit render native freehand ink as you write on a PDF or the mind-map background with the paired bridge on macOS 13 or later. The live and saved strokes share the same brush, pressure, tilt and pencil texture seed.

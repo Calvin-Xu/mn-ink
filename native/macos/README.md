@@ -67,7 +67,7 @@ Highlighter crossings depend on the ink beneath them. When the bridge has a rece
 
 Open the same synced study set in stock MarginNote and use its handwriting pen, lasso or eraser. **Map background handwriting and handwriting inside a card have separate editing targets.** For ink inside a card, select the card and choose **编辑卡片 → 卡片内手写 → 橡皮擦**.
 
-On Mac, MN Ink’s toolbar eraser and the XPPen rear tip can erase native handwriting on macOS 27 or later. Both respect the eraser size, whole-stroke or partial mode, and marker-only setting. Flip the stylus back to resume the selected brush. For MarginNote’s lasso, choose **Settings → 暂时用 MN 自带笔**, then select the native lasso. **手写** in MarginNote’s bottom toolbar selects the stock pen.
+On macOS 27 or later, use MN Ink’s toolbar eraser or the XPPen rear tip to erase native ink as you drag. Whole-stroke mode removes each mark you touch. Partial mode removes the part under the eraser, and marker-only limits either mode to highlighter ink. Lift to finish the sweep. One tap on MN Ink’s Undo restores the native handwriting erased by that gesture. Flip the stylus back to resume the selected brush. For MarginNote’s lasso, choose **Settings → 暂时用 MN 自带笔**, then select the native lasso. **手写** in MarginNote’s bottom toolbar selects the stock pen.
 
 Custom **MN Ink** layers and recognized shapes use add-on storage and its editing tools. For older add-on strokes on a mind map, MN Ink’s lasso offers **复制为原生笔迹** (Copy as native handwriting). Click **完成**, switch to MarginNote’s handwriting mode, then right-click the destination and choose **粘贴**. This makes a native copy while retaining the original. Filled and dashed shapes are excluded from native copy.
 

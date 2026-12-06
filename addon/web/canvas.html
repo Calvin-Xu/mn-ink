@@ -1645,7 +1645,7 @@ function startTool(e, edge, input) {
     armHold();
   } else if (tool === 'eraser') {
     if (sel) clearSelection(true);
-    eraser = { g: 'e' + (++lidSeq), buf: [[x, y]], sentAt: 0, inverted: input.inverted, first:true };
+    eraser = { g: 'e' + (++lidSeq), buf: [[x, y]], sentAt: 0, timer:0, inverted: input.inverted, first:true };
     cursor = [x, y];
     flushEraser(true);
   } else if (tool === 'lasso') {
@@ -1946,6 +1946,7 @@ function endTool(e, cancelled) {
     commitStroke(s, e);
   } else if (eraser) {
     var inverted = eraser.inverted;
+    clearTimeout(eraser.timer);
     // Applied erases form one undo group. Discard any unflushed tail after an
     // interrupted contact, and close the group without extending the erasure.
     if (!cancelled) {
@@ -1995,8 +1996,17 @@ function endTool(e, cancelled) {
 
 function flushEraser(force) {
   if (!eraser || !eraser.buf.length) return;
-  var now = Date.now();
-  if (!force && now - eraser.sentAt < 24) return;
+  var now = performance.now(), delay = eraser.sentAt + 24 - now;
+  if (!force && delay > 0) {
+    // Deliver the last move even if the user holds the tip still there.
+    var gesture = eraser;
+    if (!gesture.timer) gesture.timer = setTimeout(function () {
+      if (eraser === gesture) flushEraser(true);
+    }, delay);
+    return;
+  }
+  clearTimeout(eraser.timer);
+  eraser.timer = 0;
   var flat = [];
   eraser.buf.forEach(function (p) { flat.push(round(p[0]), round(p[1])); });
   var tail = eraser.buf[eraser.buf.length - 1];

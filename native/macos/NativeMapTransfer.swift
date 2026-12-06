@@ -110,7 +110,7 @@ final class NativeMapTransfer {
             let job = try Job(id: id, operation: operation, size: size)
             jobs[peer] = job
             if let entry = cache, entry.owner == peer, entry.revision == request.baseRevision {
-                return try merge(job, into: entry.drawing, peer: peer)
+                return try merge(job, into: entry.drawing, peer: peer, cachedBase: entry)
             }
             return Reply(id: id, op: "needBase", index: 0, rawDrawingLimit: NativeHandwriting.archiveLimit)
         }
@@ -163,7 +163,7 @@ final class NativeMapTransfer {
         }
     }
 
-    private func merge(_ job: Job, into drawing: PKDrawing, peer: UUID) throws -> Reply {
+    private func merge(_ job: Job, into drawing: PKDrawing, peer: UUID, cachedBase: Snapshot? = nil) throws -> Reply {
         let next: PKDrawing, body: Data
         switch job.operation {
         case .append(let stroke):
@@ -171,8 +171,13 @@ final class NativeMapTransfer {
         case .erase(let eraser):
             guard #available(macOS 27.0, *) else { throw Failure.invalid }
             guard let result = try NativeHandwriting.erase(eraser, from: drawing) else {
+                // A drag can cross a lot of blank space before hitting ink.
+                // Reuse the exact base this pane supplied for the next segment.
+                let revision = cachedBase?.revision ?? UUID().uuidString
+                let bytes = cachedBase?.bytes ?? job.size
+                cache = (peer, revision, drawing, bytes, Date())
                 jobs.removeValue(forKey: peer)
-                return Reply(id: job.id, op: "unchanged")
+                return Reply(id: job.id, op: "unchanged", size: bytes, revision: revision)
             }
             (next, body) = result
         }

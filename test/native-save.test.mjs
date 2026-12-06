@@ -384,20 +384,22 @@ function eraserFixture(onPDF = false, rear = true) {
 
 for (const rear of [true,false]) {
   const tool = rear ? 'rear-tip' : 'toolbar';
-  test(tool + ' eraser sends the native-space radius, path and marker filter; a miss leaves handwriting untouched', () => {
+  test(tool + ' eraser sends contact immediately and joins consecutive native path batches; misses leave handwriting untouched', () => {
     for (const onPDF of [false,true]) {
       const {f,ui,canvas,collect,end} = eraserFixture(onPDF, rear), scale = onPDF ? 1 : 0.5;
       collect();
       assert.ok(ui.nativeEraserGesture.contactDrawing.containsObject(canvas.native));
+      const first = f.calls[0];
+      assert.deepEqual(first.eraser, {pts:[110*scale,200*scale], radius:12*scale, mode:'partial',markerOnly:true});
       collect({first:false, pts:[110,200, 150,210]});
-      assert.deepEqual(f.calls, []);
-      end(); end();
-      assert.equal(f.calls.length, 1);
-      const req = f.calls[0];
+      assert.equal(f.calls.length, 1, 'wait for the first batch before sending the next');
+      f.w.inkReceiveMapTransfer(ui, {id:first.id, op:'unchanged'});
+      const req = f.calls[1];
       assert.deepEqual(req.eraser, {pts:[110,200,150,210].map(n => n*scale), radius:12*scale,
         mode:'partial',markerOnly:true});
       assert.equal(req.strokes, undefined);
       assert.equal(req.origin, undefined);
+      end(); end();
       f.w.inkReceiveMapTransfer(ui, {id:req.id,op:'unchanged'});
       assert.equal(ui.nativeInFlight, null);
       assert.deepEqual(f.writes, []);
@@ -405,7 +407,7 @@ for (const rear of [true,false]) {
     }
   });
 
-  test(tool + ' erasure requires one complete gesture on the same visible default layer and drawing', () => {
+  test(tool + ' erasure discards pending responses after cancellation, invalid input or a changed target', () => {
     for (const reason of ['cancel','changed transform','changed focus','document','page edge','out of bounds',
                            'wrong tip','different end','missing source','hidden','custom','lost capability','changed radius']) {
       const {f,ui,views,pdf,collect,end,scrollBy} = eraserFixture(['document','page edge'].includes(reason), rear);
@@ -425,7 +427,9 @@ for (const rear of [true,false]) {
       if (reason === 'changed radius') collect({first:false, r:18});
       end({cancelled:reason === 'cancel', rear:reason === 'different end' ? !rear : rear});
       assert.equal(ui.nativeEraserGesture, null, reason);
-      assert.deepEqual(f.calls, [], reason);
+      for (const request of f.calls.slice()) f.reply(request, {}, ui);
+      assert.equal(f.calls.length, reason === 'missing source' ? 0 : 1, reason);
+      assert.deepEqual(f.writes, [], reason);
     }
   });
 }
@@ -519,6 +523,146 @@ test('a confirmed toolbar or rear-tip erase is one reversible native edit on eit
     assert.deepEqual(canvas.native, before);
     assert.equal(f.w.inkPerformNativeHistory(ui, true), true);
     assert.deepEqual(canvas.native.marks, []);
+  }
+});
+
+test('native erase changes are visible during contact and one undo restores every changed batch', () => {
+  for (const onPDF of [false,true]) for (const rear of [false,true]) {
+    const {f,ui,canvas,collect,end} = eraserFixture(onPDF, rear);
+    canvas.native = {marks:['a','b','c']};
+    collect();
+    f.reply(f.calls[0], {}, ui);
+    assert.deepEqual(canvas.native.marks, ['a','b']);
+    assert.equal(f.w.inkPerformNativeHistory(ui, false), false, 'undo waits for tip-up');
+    collect({first:false,pts:[150,210,155,220]});
+    f.reply(f.calls[1], {}, ui);
+    assert.deepEqual(canvas.native.marks, ['a']);
+    end();
+    assert.equal(f.calls.length, 2, 'no duplicate erase at lift');
+    assert.equal(f.w.inkPerformNativeHistory(ui, false), true);
+    assert.deepEqual(canvas.native.marks, ['a','b','c']);
+    assert.equal(f.w.inkPerformNativeHistory(ui, false), false);
+    assert.equal(f.w.inkPerformNativeHistory(ui, true), true);
+    assert.deepEqual(canvas.native.marks, ['a']);
+  }
+});
+
+test('cancelling an applied eraser gesture rolls back its batches and preserves the previous redo branch', () => {
+  const {f,ui,canvas,collect,end} = eraserFixture();
+  f.stroke(); f.reply();
+  const redo = plain(canvas.native);
+  assert.equal(f.w.inkPerformNativeHistory(ui, false), true);
+  const before = plain(canvas.native);
+  collect(); f.reply(f.calls.at(-1));
+  assert.deepEqual(canvas.native.marks, []);
+  collect({first:false,pts:[160,220]});
+  const pending = f.calls.at(-1);
+  end({cancelled:true});
+  f.reply(pending);
+  assert.deepEqual(canvas.native, before);
+  assert.equal(ui.nativeRevision, null, 'cancel invalidates the helper’s edited drawing revision');
+  assert.equal(f.w.inkPerformNativeHistory(ui, false), false);
+  assert.equal(f.w.inkPerformNativeHistory(ui, true), true);
+  assert.deepEqual(canvas.native, redo);
+});
+
+test('cancellation never restores a replaced canvas or overwrites a synced edit', () => {
+  for (const change of ['sync','map canvas','PDF canvas']) {
+    const {f,ui,canvas,collect,end,pdf} = eraserFixture(change === 'PDF canvas');
+    collect(); f.reply(f.calls[0], {}, ui);
+    assert.equal(f.writes.length, 1);
+    if (change === 'sync') canvas.native = {marks:['new Apple Pencil handwriting']};
+    else if (pdf) pdf.doc.handwriting = {...canvas};
+    else f.map.canvas = {...f.map.canvas};
+    end({cancelled:true});
+    assert.equal(f.writes.length, 1, change);
+    assert.deepEqual(canvas.native.marks, change === 'sync' ? ['new Apple Pencil handwriting'] : [], change);
+  }
+});
+
+test('losing a live transfer restores only confirmed batches and ignores its delayed result', () => {
+  for (const failure of ['disconnect','timeout']) {
+    const {f,ui,canvas,collect,end} = eraserFixture();
+    canvas.native = {marks:['a','b']};
+    collect(); f.reply(f.calls[0]);
+    collect({first:false,pts:[160,220]});
+    const pending = f.calls[1];
+    if (failure === 'timeout') ui.nativeInFlight.stream.timer.fn();
+    else f.reply(pending,{ok:false,error:'disconnected'});
+    f.reply(pending);
+    end();
+    assert.deepEqual(canvas.native.marks, ['a','b']);
+    assert.equal(ui.nativeEraserGesture, null);
+    assert.equal(ui.nativeOrder.length, 0);
+    assert.deepEqual(f.backup(), {});
+  }
+});
+
+test('a pane draining inside the live eraser setter can restore only the original, still-mounted canvas', () => {
+  for (const replaced of [false,true]) {
+    const {f,ui,canvas,collect} = eraserFixture();
+    const setter = canvas.performSelectorWithObject.bind(canvas);
+    canvas.performSelectorWithObject = (key, next) => {
+      setter(key, next);
+      if (f.writes.length === 1) {
+        f.w.inkDrainNativeStrokes(ui);
+        if (replaced) f.map.canvas = {...f.map.canvas};
+      }
+    };
+    collect(); f.reply(f.calls[0]);
+    assert.equal(f.writes.length, replaced ? 1 : 2);
+    assert.deepEqual(canvas.native.marks, replaced ? [] : ['old native ink']);
+    assert.equal(ui.nativeOrder.length, 0);
+  }
+});
+
+test('live eraser waits for the preceding pen and keeps that pen in the grouped undo snapshot', () => {
+  const {f,ui,canvas,collect,end} = eraserFixture();
+  f.stroke();
+  collect();
+  assert.equal(f.calls.length, 1, 'the pen owns this queue slot');
+  f.reply(f.calls[0]);
+  const afterPen = plain(canvas.native);
+  assert.ok(f.calls[1].eraser);
+  f.reply(f.calls[1]);
+  assert.equal(canvas.native.marks.length, afterPen.marks.length - 1, 'erase is visible before lift');
+  end();
+  assert.equal(f.w.inkPerformNativeHistory(ui, false), true);
+  assert.deepEqual(canvas.native, afterPen);
+  assert.equal(f.w.inkPerformNativeHistory(ui, false), true);
+  assert.deepEqual(canvas.native.marks, ['old native ink']);
+});
+
+test('a new eraser contact while the prior pen-up settles has a separate undo boundary', () => {
+  const {f,ui,canvas,collect,end} = eraserFixture();
+  canvas.native = {marks:['a','b','c']};
+  collect();
+  f.reply(f.calls[0]);
+  collect({first:false,pts:[145,220]});
+  end();
+  collect({g:'erase2'});
+  assert.equal(f.calls.length, 2);
+  f.reply(f.calls[1]);
+  assert.deepEqual(canvas.native.marks, ['a']);
+  f.reply(f.calls[2]);
+  end({g:'erase2'});
+  assert.deepEqual(canvas.native.marks, []);
+  assert.equal(f.w.inkPerformNativeHistory(ui, false), true);
+  assert.deepEqual(canvas.native.marks, ['a']);
+  assert.equal(f.w.inkPerformNativeHistory(ui, false), true);
+  assert.deepEqual(canvas.native.marks, ['a','b','c']);
+});
+
+test('one erase can finish its own add-on changes while an unrelated add-on commit keeps undo precedence', () => {
+  for (const sameGesture of [true,false]) {
+    const {f,ui,views,canvas,collect} = eraserFixture();
+    f.w.inkPushState = () => {};
+    collect(); f.reply(f.calls[0]);
+    f.store.dirty._ = true;
+    if (!sameGesture) f.w.inkCommit('separate edit');
+    f.w.inkHandleMsg(views, {t:'eraseEnd', g:'erase1', rear:true});
+    assert.equal(f.w.inkPerformNativeHistory(ui, false), sameGesture ? true : null);
+    assert.deepEqual(canvas.native.marks, sameGesture ? ['old native ink'] : []);
   }
 });
 

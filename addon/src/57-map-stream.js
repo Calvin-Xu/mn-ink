@@ -54,7 +54,7 @@ function inkReceiveMapTransfer(ui, msg) {
   try {
     if (msg.op === 'error') throw new Error(msg.error || 'The native handwriting transfer failed.');
     if (msg.op === 'unchanged' && job.eraser && (stream.phase === 'start' || stream.phase === 'merge')) {
-      inkFinishUnchangedErase(ui, job);
+      inkFinishUnchangedErase(ui, job, msg);
       return;
     }
     if (msg.op === 'needBase' && (stream.phase === 'start' || stream.phase === 'upload')) {

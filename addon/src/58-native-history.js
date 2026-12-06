@@ -7,6 +7,36 @@ function inkHistorySnapshot(drawing, bytes) {
   return {drawing: drawing, match: NSSet.setWithObject(drawing), bytes: bytes || INK_NATIVE_HISTORY_BYTES};
 }
 
+// Keep the first and latest confirmed drawings while the eraser owns this
+// queue slot. Intermediate samples never consume undo steps or discard redo.
+function inkRememberLiveErase(job, before, after, beforeBytes, afterBytes) {
+  var edit = job.eraseEdit;
+  if (!edit) edit = job.eraseEdit = {before:inkHistorySnapshot(before, beforeBytes)};
+  edit.after = inkHistorySnapshot(after, afterBytes);
+}
+
+function inkFinishLiveEraseHistory(ui, job, cancelled, views) {
+  var edit = job.eraseEdit;
+  if (!edit) return true; // No batch changed the drawing.
+  job.eraseEdit = null;
+  try {
+    if (INK_PANES[ui.surface] !== ui || !inkNativeJobMatches(ui, job, views)) return false;
+    var current = inkGetNativeDrawing(job.canvas);
+    if (!current || !edit.after.match.containsObject(current)) return false;
+    if (cancelled) {
+      ui.nativeRevision = null;
+      job.canvas.performSelectorWithObject('setDrawing:', edit.before.drawing);
+      var restored = inkGetNativeDrawing(job.canvas);
+      if (!restored || !edit.before.match.containsObject(restored)) return false;
+      inkAdvanceNativeErasers(ui, job, current, edit.before.match);
+    } else {
+      inkRememberNativeEdit(ui, job, edit.before.drawing, edit.after.drawing,
+        edit.before.bytes, edit.after.bytes, views);
+    }
+    return true;
+  } catch (_) { return false; }
+}
+
 function inkRememberNativeEdit(ui, job, before, after, beforeBytes, afterBytes, views) {
   if (!ui || INK_PANES[ui.surface] !== ui || !INK_STORE || !before || !after ||
       job.historyGeneration !== (INK_STORE.historyGeneration || 0)) return;
