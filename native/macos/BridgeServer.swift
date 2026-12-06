@@ -13,7 +13,7 @@ final class BridgeServer {
     private var peers: [ObjectIdentifier: Peer] = [:]
     private let encoder = JSONEncoder()
     var prepareClient: (() -> Void)?
-    private var monitoring: Bool?
+    private var monitoringStatus: [String: Bool] = [:]
     var onReady: (() -> Void)?
     var boundPort: UInt16? { listener.port?.rawValue }
     var onClientChange: ((Int) -> Void)?
@@ -96,8 +96,8 @@ final class BridgeServer {
             }
             self.prepareClient?()
             peer.authenticated = true
-            var ready = ["ready": true]
-            ready["monitoring"] = self.monitoring
+            var ready = self.monitoringStatus
+            ready["ready"] = true
             let readyData = try! self.encoder.encode(ready) // A dictionary of Booleans always encodes.
             self.send(readyData, to: peer)
             self.notifyClientCount()
@@ -105,10 +105,11 @@ final class BridgeServer {
         }
     }
 
-    func setMonitoring(_ value: Bool) {
-        guard monitoring != value else { return }
-        monitoring = value
-        let data = Data((value ? #"{"monitoring":true}"# : #"{"monitoring":false}"#).utf8)
+    func setMonitoring(_ listening: Bool, permissionGranted: Bool) {
+        let status = ["monitoring": listening, "inputMonitoringGranted": permissionGranted]
+        guard monitoringStatus != status else { return }
+        monitoringStatus = status
+        let data = try! encoder.encode(status)
         for peer in Array(peers.values) where peer.authenticated { send(data, to: peer) }
     }
 

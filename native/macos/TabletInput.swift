@@ -219,10 +219,15 @@ final class PenMonitor {
         self.onUpdate = onUpdate
     }
 
-    var isListening: Bool { tap != nil }
+    var isListening: Bool {
+        guard let tap else { return false }
+        return CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap)
+    }
 
     func start() {
-        guard tap == nil, CGPreflightListenEventAccess() else { return }
+        guard !isListening, CGPreflightListenEventAccess() else { return }
+        // Recreate a port that WindowServer disabled or invalidated.
+        if tap != nil { stop() }
         if observers.isEmpty {
             let session = CGSessionCopyCurrentDictionary() as? [String: Any]
             sessionActive = session?[kCGSessionOnConsoleKey as String] as? Bool ?? true

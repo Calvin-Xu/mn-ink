@@ -44,8 +44,20 @@ function fixture() {
   }
   const resets = [];
   window.mnTabletCancelContact = lifted => resets.push(lifted);
-  return { window, advance, packet, pointer, read, resets, reset: () => message({ reset: true }) };
+  return { window, advance, packet, pointer, read, resets, message, reset: () => message({ reset: true }) };
 }
+
+test('a paired helper distinguishes permission from event tap availability and supports old status packets', () => {
+  const { window, message } = fixture();
+  message({ monitoring: false, inputMonitoringGranted: false });
+  assert.equal(window.mnTabletBridgeState(), 'needs Input Monitoring');
+  message({ monitoring: false, inputMonitoringGranted: true });
+  assert.equal(window.mnTabletBridgeState(), 'Input Monitoring granted · tablet event tap unavailable');
+  message({ monitoring: false });
+  assert.equal(window.mnTabletBridgeState(), 'tablet monitoring unavailable');
+  message({ monitoring: true });
+  assert.equal(window.mnTabletBridgeState(), 'connected');
+});
 
 for (const kind of ['pen', 'mouse', 'touch']) {
   test(kind + '-classified contact uses the native pressure ramp and eraser identity', () => {

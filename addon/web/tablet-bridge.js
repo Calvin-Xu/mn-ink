@@ -7,12 +7,15 @@
   var macHost = /*@@TABLET_HOST@@*/ true;
   if (!config || !macHost || typeof WebSocket === 'undefined') return;
 
-  var socket, retryTimer, deliveryTimer, state = 'offline', monitoring = true;
+  var socket, retryTimer, deliveryTimer, state = 'offline', monitoring = true, permissionGranted = null;
   var samples = [], pending = [], stroke = null, sequence = 0, usedSequence = 0;
   var maxWait = 20, downTolerance = 45, moveTolerance = 55;
   var retryDelay = 500, packetCount = 0, lastPacket = null;
   window.mnTabletBridgeState = function () {
-    return state === 'connected' && !monitoring ? 'needs Input Monitoring' : state;
+    if (state !== 'connected' || monitoring) return state;
+    if (permissionGranted === false) return 'needs Input Monitoring';
+    if (permissionGranted === true) return 'Input Monitoring granted · tablet event tap unavailable';
+    return 'tablet monitoring unavailable';
   };
   window.mnTabletPacketStatus = function () {
     if (!lastPacket) return '0 tablet packets';
@@ -275,6 +278,8 @@
   function connect() {
     if (socket || document.hidden) return;
     state = 'connecting';
+    monitoring = true;
+    permissionGranted = null;
     var peer = new WebSocket('ws://127.0.0.1:' + config.port);
     socket = peer;
     peer.onopen = function () { peer.send(JSON.stringify({token: config.token})); };
@@ -284,6 +289,7 @@
       try { data = JSON.parse(event.data); } catch (_) { return; }
       if (typeof data.monitoring === 'boolean') {
         monitoring = data.monitoring;
+        permissionGranted = typeof data.inputMonitoringGranted === 'boolean' ? data.inputMonitoringGranted : null;
         if (!monitoring) reset(true);
       }
       if (data.ready === true) { state = 'connected'; retryDelay = 500; return; }

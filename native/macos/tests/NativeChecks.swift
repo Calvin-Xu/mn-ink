@@ -126,15 +126,21 @@ import Foundation
             else { fatalError("Expected JSON text frame") }
             return obj
         }
-        server.setMonitoring(false)
+        server.setMonitoring(false, permissionGranted: false)
         let unauthorized = client()
         let paired = client()
         try await paired.send(.string("{\"token\":\"\(token)\"}"))
         let ready = try await json(paired)
-        check(ready["ready"] as? Bool == true && ready["monitoring"] as? Bool == false, "Failed pairing or permission status")
-        server.setMonitoring(true)
+        check(ready["ready"] as? Bool == true && ready["monitoring"] as? Bool == false
+              && ready["inputMonitoringGranted"] as? Bool == false, "Failed pairing or permission status")
+        server.setMonitoring(false, permissionGranted: true)
+        let unavailable = try await json(paired)
+        check(unavailable["monitoring"] as? Bool == false && unavailable["inputMonitoringGranted"] as? Bool == true,
+              "Missed granted permission with an unavailable tap")
+        server.setMonitoring(true, permissionGranted: true)
         let status = try await json(paired)
-        check(status["monitoring"] as? Bool == true, "Missing permission change")
+        check(status["monitoring"] as? Bool == true && status["inputMonitoringGranted"] as? Bool == true,
+              "Missing event tap recovery")
         let sample = PenSample(t: 1234, pressure: 0.3125, eraser: true, contact: true, phase: "down")
         server.publish(.sample(sample))
         let obj = try await json(paired)

@@ -4,13 +4,19 @@ This fork adds tablet pressure and a temporary rear eraser to MN Ink. Choose a p
 
 ## Build and install
 
-On the Mac that will use the tablet, install Node.js and the Xcode Command Line Tools. From the repository root run:
+On the Mac that will use the tablet, install Node.js and the Xcode Command Line Tools. If you have an Apple Development signing certificate, use the same identity for each build so macOS can recognize the helper across updates. List valid identities with `security find-identity -v -p codesigning`, then save the chosen certificate's fingerprint in this checkout.
+
+```sh
+git config --local mnink.signingIdentity YOUR_CERTIFICATE_FINGERPRINT
+```
+
+`MNINK_SIGNING_IDENTITY` overrides the checkout setting for a single build. With neither setting, the build uses an ad hoc signature tied to that particular helper binary. Build the paired add-on and helper from the repository root.
 
 ```sh
 npm run build:tablet
 ```
 
-1. Copy `dist/MN Ink Tablet Bridge.app` to your Applications folder and open it. Its pencil-tip menu shows the connection status.
+1. Copy `dist/MN Ink Tablet Bridge.app` to `~/Applications/MN Ink Tablet Bridge.app` and open that copy. Its pencil-tip menu shows the connection status.
 2. Open the versioned `MNInk-Tablet-*.mnaddon` file from this build's `dist` folder with MarginNote. Accept the extension update and follow MarginNote's restart prompt. It updates the existing MN Ink extension in place. The original extension ID, preferences and notebook storage keys are retained.
 3. Open a study set containing a PDF or mind map and click **MN Ink · Tablet** in its toolbar. With the MN Ink drawing toolbar visible, the helper shows **Connected to MN Ink**. If it shows **Input Monitoring required**, choose **Enable Input Monitoring…** and allow **MN Ink Tablet Bridge** in System Settings. If macOS requests a relaunch, reopen the helper.
 4. In a split study set, select **PDF** to write on the document or **Mind Map (脑图)** to write on the map. The toolbar starts vertically on the right of the selected pane. Drag its dotted grip to reposition it, or click the grip to choose an edge. MN Ink remembers the position when you switch panes or reopen the toolbar.
@@ -19,6 +25,10 @@ npm run build:tablet
 Build the add-on and helper together. They share a random local pairing key kept under the git-ignored `dist/` directory. Rebuilding in the same checkout reuses the key. To use a different Mac, run the build there. If you replace one half of the pair, update the other half from the same build.
 
 **Waiting for MN Ink** is the helper's idle status. It appears before you open the add-on's drawing toolbar and when its window is hidden. Returning to a visible window with the drawing toolbar still open reconnects automatically. In MarginNote 5, use the template's **MN Ink · Tablet** button to open that toolbar directly.
+
+### Input Monitoring still required after an update
+
+If System Settings shows the bridge enabled and the helper still reports **Input Monitoring required** after a relaunch, the entry may refer to an older signature. Quit the bridge from its pencil-tip menu. In **System Settings → Privacy & Security → Input Monitoring**, select the **MN Ink Tablet Bridge** entry and remove it with **−**. Click **+**, press **⌘⇧G**, enter `~/Applications/MN Ink Tablet Bridge.app`, and add that copy. Enable it, reopen the installed helper, and open MN Ink's drawing toolbar in MarginNote. The pencil-tip menu should show **Connected to MN Ink**.
 
 ## How it works
 

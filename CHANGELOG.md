@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.7 — 2026-12-06 · macOS tablet fork
+
+- The macOS bridge can reuse a development signing identity across updates. Its status now distinguishes macOS Input Monitoring approval from starting the tablet listener.
+
 ## v0.5.6 — 2026-12-06 · macOS tablet fork
 
 - Draw from the paired helper's pen positions when MarginNote receives tablet contact but its drawing page gets no pen-down event. Check the active pane and its controls before starting the stroke.

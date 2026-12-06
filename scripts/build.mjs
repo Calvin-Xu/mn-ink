@@ -73,6 +73,16 @@ if (tablet) {
     MNInkBridgePort: 38965, MNInkBridgeToken: bridgeToken,
   };
   execFileSync('plutil', ['-convert', 'xml1', '-o', path.join(contents, 'Info.plist'), '-'], {input: JSON.stringify(plist)});
-  execFileSync('codesign', ['--force', '--sign', '-', path.dirname(contents)], {stdio: 'inherit'});
+  let signingIdentity = process.env.MNINK_SIGNING_IDENTITY?.trim();
+  if (!signingIdentity && fs.existsSync(path.join(root, '.git'))) {
+    try {
+      signingIdentity = execFileSync('git', ['config', '--local', '--get', 'mnink.signingIdentity'], {
+        cwd: root, encoding: 'utf8',
+      }).trim();
+    } catch (error) {
+      if (error.status !== 1) throw error; // Exit 1 means the key is unset.
+    }
+  }
+  execFileSync('codesign', ['--force', '--sign', signingIdentity || '-', path.dirname(contents)], {stdio: 'inherit'});
   console.log('built dist/MN Ink Tablet Bridge.app');
 }

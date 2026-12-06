@@ -11,6 +11,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionTimer: Timer?
     private var connections = 0
     private var networkState = "Starting"
+    private var inputMonitoringGranted = CGPreflightListenEventAccess()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -71,27 +72,30 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshPermission(wantsMonitoring: Bool) {
         guard let monitor else { return }
-        let permitted = CGPreflightListenEventAccess()
-        if permitted && wantsMonitoring {
+        inputMonitoringGranted = CGPreflightListenEventAccess()
+        if inputMonitoringGranted && wantsMonitoring {
             monitor.start()
         } else {
             monitor.stop()
         }
-        if wantsMonitoring { server?.setMonitoring(monitor.isListening) }
+        if wantsMonitoring {
+            server?.setMonitoring(monitor.isListening, permissionGranted: inputMonitoringGranted)
+        }
     }
 
     private func refreshStatus() {
-        let listening = connections == 0 ? CGPreflightListenEventAccess() : monitor?.isListening ?? false
-        if !listening && networkState == "Ready" {
-            status.title = "Input Monitoring required"
-        } else if connections > 0 && networkState == "Ready" {
-            status.title = "Connected to MN Ink"
-        } else if networkState == "Ready" {
-            status.title = "Waiting for MN Ink"
-        } else {
+        if networkState != "Ready" {
             status.title = networkState
+        } else if !inputMonitoringGranted {
+            status.title = "Input Monitoring required"
+        } else if connections == 0 {
+            status.title = "Waiting for MN Ink"
+        } else if monitor?.isListening == true {
+            status.title = "Connected to MN Ink"
+        } else {
+            status.title = "Input Monitoring granted · tablet event tap unavailable"
         }
-        allow.isHidden = listening || monitor == nil
+        allow.isHidden = inputMonitoringGranted || monitor == nil
         item?.button?.toolTip = "MN Ink Tablet Bridge — " + status.title
     }
 
