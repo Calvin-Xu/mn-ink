@@ -1,36 +1,36 @@
-# MN Ink · Tablet 数位板版（MarginNote 5）
+# MN Ink · Tablet for MarginNote 5
 
-简体中文 · [English](README.en.md)
+English · [简体中文](README.zh-CN.md)
 
-在 Mac 上用 XPPen 书写，同步学习集后，即可在 iPad 上用 Apple Pencil 和 MarginNote 自带的工具继续编辑。本分支把 PDF 页面和脑图背景上的自由手写保存为学习集中的原生 PencilKit 笔迹，支持画笔、铅笔和荧光笔。
+Write with an XPPen on a Mac, then edit the same handwriting with Apple Pencil in stock MarginNote on iPad. This fork saves freehand pen, pencil and highlighter strokes on PDF pages and the mind-map background as native PencilKit handwriting in the study set.
 
-## 在 Mac 上安装
+## Set up the Mac
 
-已验证的环境为 macOS 27、MarginNote 5 和 XPPen 驱动。在本仓库 `xppen` 分支的根目录下，使用 Node.js 与包含 macOS 27 SDK 的 Xcode 命令行工具，同时构建插件和桥接程序。
+The tested setup is MarginNote 5 on macOS 27 with the XPPen driver. From this fork’s `xppen` branch, use Node.js and Xcode Command Line Tools with the macOS 27 SDK to build the extension and its companion app together.
 
 ```sh
 npm run build:tablet
 ```
 
-1. 将 `dist/MN Ink Tablet Bridge.app` 复制到 `~/Applications/`，打开该程序，然后在「系统设置 → 隐私与安全性 → 输入监控」中允许它读取数位笔输入。
-2. 用 MarginNote 打开 `dist/MNInk-Tablet-v<版本号>.mnaddon`，确认安装或更新。
-3. 打开学习集，选择 **MN Ink · Tablet**。桥接程序的菜单应显示 **Connected to MN Ink**。
+1. Copy `dist/MN Ink Tablet Bridge.app` to `~/Applications/` and open it. Allow the bridge under **System Settings → Privacy & Security → Input Monitoring**.
+2. Open `dist/MNInk-Tablet-v<version>.mnaddon` with MarginNote and accept the installation or update.
+3. Open a study set and select **MN Ink · Tablet**. The bridge’s menu should show **Connected to MN Ink**.
 
-插件与桥接程序共用一个本机配对密钥。两份构建产物都包含该密钥，请私下留存。更新时沿用同一份仓库和密钥。首次安装、签名和数位笔压感与倾角的检查方法见 [Mac 安装指南（英文）](native/macos/README.md#build-and-install)。
+Each build pair shares a private key. Keep both outputs private and reuse the same checkout and key when updating. The Mac guide covers first-time setup, signing, and pressure and tilt diagnostics. [Build and installation guide](native/macos/README.md#build-and-install)
 
-## 在 Mac 上书写，在 iPad 上继续编辑
+## Write on Mac and edit on iPad
 
-- **选择手写层。** 将 MN Ink 保持在**默认图层**，再用 **MarginNote 自带的手写层菜单**选择要写入的图层。PDF 和脑图共用一套工具栏，可以直接在任一侧落笔。双页阅读时，每一笔都应在落笔的那一页内完成。
-- **调整笔刷。** 再点一次当前工具，可设置笔刷、不透明度以及 PDF 和脑图各自的粗细。用钢笔轻写或重写可以改变线宽。开启倾斜响应后，侧锋书写会改变笔触形状。书写时由 PencilKit 实时渲染，抬笔后由 MarginNote 保存。[笔刷设置与原生笔型（英文）](native/macos/README.md#brushes-and-native-ink)
-- **擦除与缩放。** 使用 MN Ink 工具栏上的橡皮擦或受支持的 XPPen 笔尾橡皮，笔迹会随擦除动作消失。支持整笔擦除、局部擦除和只擦荧光笔。在 MN Ink 中点一次撤销，即可恢复这一次连续擦除的原生笔迹。工具栏默认竖排在右侧，拖动点状手柄可移动位置。在任一侧用 Mac 触控板捏合可缩放该窗格。
-- **在 iPad 上接着写。** iPad 上只需 MarginNote 和 Apple Pencil。打开同步后的学习集，用 MarginNote 自带的画笔、套索或橡皮擦编辑原生笔迹。Apple Pencil 做出的修改会随学习集同步回 Mac。要编辑**卡片内**的笔迹，请打开该卡片的手写编辑器。[iPad 原生手写编辑说明（英文）](native/macos/README.md#editable-handwriting-on-the-ipad)
+- **Choose the handwriting layer.** Leave MN Ink on its **default layer** and use **MarginNote’s handwriting-layer picker** to choose where native strokes are saved. The same toolbar serves the PDF and the mind map. Write directly in either pane. In a PDF spread, keep each stroke on the page where it began.
+- **Adjust the pen.** Tap the selected tool again for its brush settings, including per-tool opacity and separate PDF and map widths. Pressure changes the nib width of a Fountain Pen stroke. Tilt response can elongate its nib as you lean the pen. PencilKit renders the moving pen, pencil or marker and MarginNote saves the stroke at lift. [Brush settings and native equivalents](native/macos/README.md#brushes-and-native-ink)
+- **Erase and navigate.** Use MN Ink’s toolbar eraser or a supported XPPen rear tip. Ink disappears during the drag. Whole-stroke, partial and marker-only modes are available, and one MN Ink Undo restores the native ink erased by one sweep. The toolbar starts vertically on the right. Drag its dotted grip to reposition it or pinch on the Mac trackpad over either pane to zoom.
+- **Continue on iPad.** The iPad needs only MarginNote and Apple Pencil. Open the synced study set and use MarginNote’s own pen, lasso or eraser. Apple Pencil edits sync back to the Mac through MarginNote. For handwriting *inside* a card, open that card’s handwriting editor. [Editing native handwriting](native/macos/README.md#editable-handwriting-on-the-ipad)
 
-## 何时使用 MN Ink 图层
+## When to use an MN Ink layer
 
-如果希望用插件套索旋转笔迹、改颜色或将笔迹绑定到卡片，可以写在自定义 MN Ink 图层上。自动识别出的规整图形也由插件存储，即使它们画在默认图层上。要选择或移动原生手写笔迹，请用 MarginNote 自带的套索。尺子、格子纸和临时激光笔可从书写工具栏打开。
+Use a custom MN Ink layer for ink you want to edit with the add-on’s lasso, such as strokes you want to rotate, recolor or bind to a card. Recognized shapes also use add-on storage, even on the default layer. Use MarginNote’s own lasso for native handwriting. The ruler, grid and temporary laser pointer are available from the drawing toolbar.
 
-## 开发与致谢
+## Development and credits
 
-`npm test` 运行 JavaScript 与无头 Chrome 测试。在 macOS 上，`npm run test:tablet` 检查桥接程序、PencilKit 和与桥接程序配对的 WebKit 书写视图。[从数位笔输入到原生笔迹（英文）](native/macos/README.md#how-it-works) · [更新记录](CHANGELOG.md)
+Run `npm test` for the JavaScript and headless Chrome tests. On macOS, run `npm run test:tablet` for the bridge, PencilKit and paired WebKit tests. [Stroke capture and native saves](native/macos/README.md#how-it-works) · [Changelog](CHANGELOG.md)
 
-本分支基于 Xiaoran Li 开发的 MN Ink 插件。插件图层的笔刷渲染使用 perfect-freehand。[原版 MN Ink](https://github.com/Jacky1n7/mn-ink) · [perfect-freehand](https://github.com/steveruizok/perfect-freehand) · [MIT 许可证](LICENSE)
+This fork builds on Xiaoran Li’s MN Ink add-on. Its add-on brush renderer uses perfect-freehand. [Upstream MN Ink](https://github.com/Jacky1n7/mn-ink) · [perfect-freehand](https://github.com/steveruizok/perfect-freehand) · [MIT license](LICENSE)
