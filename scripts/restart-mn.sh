@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Dev helper: start MarginNote again after a crash and reopen a notebook.
+# Legacy developer helper for MarginNote 4. Reopen a notebook after a crash.
 #   scripts/restart-mn.sh <notebookId>
 # MarginNote then asks whether to disable extensions — answer "No". With
 # MNINK_TOOLS pointing at a folder holding a CGEvent "click <x> <y>" helper,

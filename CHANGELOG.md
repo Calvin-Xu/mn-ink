@@ -1,5 +1,7 @@
 # Changelog
 
+For current installation and compatibility, see the [Mac tablet guide](native/macos/README.md). Versions through 0.5.1 describe the original MN Ink add-on.
+
 ## v0.5.22 — 2026-12-06 · macOS tablet fork
 
 - Erase native handwriting as the toolbar eraser or the stylus’s rear tip moves across the PDF or mind map. A single native sweep is one Undo step, including partial and marker-only erasing.
@@ -7,7 +9,7 @@
 
 ## v0.5.21 — 2026-12-06 · macOS tablet fork
 
-- See PencilKit render native freehand ink as you write on a PDF or the mind-map background with the paired bridge on macOS 13 or later. The live and saved strokes share the same brush, pressure, tilt and pencil texture seed.
+- See PencilKit render native freehand ink as you write on a PDF or the mind-map background with the paired Mac bridge. The live and saved strokes share the same brush, pressure, tilt and pencil texture seed.
 - Keep the preview visible through the native save. Preview frames are temporary and create no handwriting or undo entries.
 
 ## v0.5.20 — 2026-12-06 · macOS tablet fork

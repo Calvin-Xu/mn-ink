@@ -98,7 +98,7 @@ const harness = `<script>
   function webGesture(target, type, x, y, scale) {
     var event = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: x, clientY: y, scale: scale });
     target.dispatchEvent(event);
-    return event.defaultPrevented;
+    return event;
   }
   later(60, function () {
     beforeZoom = Object.assign({}, view);
@@ -119,7 +119,7 @@ const harness = `<script>
     out.webPinch = Math.abs(view.z / z0 - 1.5) < 0.00001 && Math.abs(toScreen(at[0], at[1])[0]) < 0.00001;
     z0 = view.z;
     var button = toolBtn('settings');
-    out.controlPinch = !webGesture(button, 'gesturestart', 100, 200, 1);
+    out.controlPinch = !webGesture(button, 'gesturestart', 100, 200, 1).defaultPrevented;
     webGesture(button, 'gesturechange', 100, 200, 2);
     webGesture(button, 'gestureend', 100, 200, 2);
     out.controlPinch = out.controlPinch && view.z === z0;
@@ -175,11 +175,12 @@ const harness = `<script>
       Math.hypot(toScreen(anchor[0], anchor[1])[0] - x, toScreen(anchor[0], anchor[1])[1] - y) < 0.00001;
   });
   later(60, function () {
-    var x = W / 3, y = H / 2, t = Date.now(), initialZ = view.z;
-    webGesture(cv, 'gesturestart', x, y, 1);
+    var x = W / 3, y = H / 2, initialZ = view.z;
+    var start = webGesture(cv, 'gesturestart', x, y, 1);
     webGesture(cv, 'gesturechange', x, y, 1.2);
     webGesture(cv, 'gestureend', x, y, 1.2);
-    // Host -> WebKit delivery can occur after the entire DOM gesture.
+    // Deliver the same gesture late, using the time of its actual DOM event.
+    var t = performance.timeOrigin + start.timeStamp;
     nativeGesture('begin', 1, x, y, t);
     nativeGesture('move', 1.2, x, y, t + 2);
     nativeGesture('end', 1.2, x, y, t + 3);
@@ -816,25 +817,34 @@ const html = page()
   .replace('<head>', '<head>' + prelude)
   .replace('</body>', harness + '</body>')
   .replace('<body>', '<body style="background:#f4f4f2">');
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mnink-page-'));
-const file = path.join(dir, 'page.html');
-fs.writeFileSync(file, html);
-
-const args = ['--headless', '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${path.join(dir, 'prof')}`,
-  '--virtual-time-budget=12000', '--window-size=1024,720'];
-// Headless Chrome finishes the work but often does not exit: read until done, then kill.
-function chrome(extra, until) {
-  return new Promise((resolve, reject) => {
-    const p = spawn(CHROME, [...args, ...extra, 'file://' + file], { stdio: ['ignore', 'pipe', 'ignore'] });
-    let out = '';
-    const timer = setTimeout(() => { p.kill('SIGKILL'); reject(new Error('chrome timed out')); }, 25000);
-    const check = () => {
-      if (until(out)) { clearTimeout(timer); p.kill('SIGKILL'); resolve(out); }
-    };
-    p.stdout.on('data', (d) => { out += d; check(); });
-    const poll = setInterval(() => { if (until(out)) { clearInterval(poll); check(); } }, 300);
-    p.on('exit', () => { clearInterval(poll); clearTimeout(timer); resolve(out); });
-  });
+async function chrome(extra, until) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mnink-page-'));
+  try {
+    const file = path.join(dir, 'page.html');
+    fs.writeFileSync(file, html);
+    const args = ['--headless', '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${path.join(dir, 'prof')}`,
+      '--virtual-time-budget=12000', '--window-size=1024,720', ...extra, 'file://' + file];
+    return await new Promise((resolve, reject) => {
+      const p = spawn(CHROME, args, {stdio:['ignore', 'pipe', 'ignore']});
+      let out = '', timedOut = false;
+      // Some Chrome versions stay alive after producing the DOM or screenshot.
+      // Wait for the child to close before removing the profile it was using.
+      const check = () => { if (!p.killed && until(out)) p.kill('SIGKILL'); };
+      const poll = setInterval(check, 300);
+      const timer = setTimeout(() => { timedOut = true; p.kill('SIGKILL'); }, 25000);
+      p.stdout.on('data', (d) => { out += d; check(); });
+      p.once('error', reject);
+      p.once('close', () => {
+        clearInterval(poll);
+        clearTimeout(timer);
+        if (timedOut) reject(new Error('Chrome timed out'));
+        else if (!until(out)) reject(new Error('Chrome closed before producing the requested output'));
+        else resolve(out);
+      });
+    });
+  } finally {
+    fs.rmSync(dir, {recursive:true, force:true, maxRetries:4, retryDelay:100});
+  }
 }
 
 if (shot) {

@@ -1,9 +1,10 @@
 // Build the add-on.
 //
-//   node scripts/build.mjs          release build → dist/MNInk-v<version>.mnaddon
+//   npm run build:tablet            paired macOS helper and MNInk-Tablet-v<version>.mnaddon
+//   node scripts/build.mjs          standalone add-on → dist/MNInk-v<version>.mnaddon
 //   node scripts/build.mjs --dev    adds the hot-reload channel (scripts/dev.mjs)
 //
-// Output: dist/addon/{main.js,mnaddon.json,logo.png} and the zipped .mnaddon.
+// dist/addon/ stages the extension. dist/.tablet-pairing-key pairs future tablet builds.
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';

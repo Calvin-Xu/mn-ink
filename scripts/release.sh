@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build the release add-on and publish it as a GitHub release for package.json's version.
+# Publish the standalone, unpaired add-on as a GitHub release.
+# Build the Mac tablet edition locally with npm run build:tablet.
 # Assets: MNInk-v<version>.mnaddon plus MNInk.mnaddon for releases/latest/download links.
 set -eu
 cd "$(dirname "$0")/.."

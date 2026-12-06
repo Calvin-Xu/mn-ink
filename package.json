@@ -2,7 +2,7 @@
   "name": "mn-ink",
   "version": "0.5.22",
   "private": true,
-  "description": "Notability / GoodNotes-style handwriting for MarginNote 4: pressure brushes, shape snapping, GoodNotes lasso, PDF pages, stored inside the notebook",
+  "description": "Pressure- and tilt-sensitive tablet handwriting for MarginNote 5 on macOS, editable with Apple Pencil in MarginNote on iPad.",
   "type": "module",
   "license": "MIT",
   "author": "Jacky1n7",
@@ -23,8 +23,8 @@
     "marginnote",
     "handwriting",
     "apple-pencil",
-    "perfect-freehand",
-    "goodnotes",
-    "notability"
+    "pencilkit",
+    "xppen",
+    "drawing-tablet"
   ]
 }
