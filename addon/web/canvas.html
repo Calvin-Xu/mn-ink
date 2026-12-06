@@ -35,7 +35,7 @@
     -webkit-tap-highlight-color: transparent;
     font: 13px/1.25 -apple-system, "PingFang SC", "Hiragino Sans GB", sans-serif; color: var(--ink);
   }
-  canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; }
+  canvas { position: fixed; left: 0; top: 0; }
   #grid { pointer-events: none; }
   #live { touch-action: none; cursor: crosshair; }
   #live.c-none { cursor: none; }
@@ -106,6 +106,39 @@
     .barTools .sizes { width: 90px; }
     .barTools .size { width: 30px; }
   }
+  #bar.vertical {
+    bottom: auto; transform: none; flex-direction: column; width: 62px; padding: 4px;
+    touch-action: pan-y;
+  }
+  #bar.vertical .barTools {
+    flex-direction: column; min-height: 0; width: 100%; padding: 2px; margin: 0;
+    overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none;
+  }
+  #bar.vertical .barTools::-webkit-scrollbar { display: none; }
+  #bar.vertical .btn { width: 36px; height: 33px; }
+  #bar.vertical .btn svg { width: 21px; height: 21px; }
+  #bar.vertical .grip { width: 100%; height: 19px; cursor: grab; touch-action: none; }
+  #bar.vertical .grip:active { cursor: grabbing; }
+  #bar.vertical .grip svg { transform: rotate(90deg); }
+  #bar.vertical .sep { width: 26px; height: 1px; margin: 4px 0; }
+  #bar.vertical .surf { flex-direction: column; margin: 0 0 4px; }
+  #bar.vertical .surf button { height: 25px; padding: 0 7px; white-space: nowrap; }
+  #bar.vertical .colors { width: 100%; display: grid; grid-template-columns: repeat(2, 20px); gap: 7px 6px; padding: 5px 0; }
+  #bar.vertical .sw, #bar.vertical .drop { width: 20px; height: 20px; margin: 0; }
+  #bar.vertical .drop svg { width: 16px; height: 16px; }
+  #bar.vertical .hint, #bar.vertical .colors:has(> .hint), #bar.vertical .slot:empty { display: none; }
+  #bar.vertical .colors:has(> .hint) + .sep, #bar.vertical .slot:empty + .sep { display: none; }
+  #bar.vertical .sizes { width: 100%; flex-direction: column; gap: 0; }
+  #bar.vertical .size { width: 34px; height: 23px; }
+  #bar.vertical .done { width: 100%; margin: 3px 0 0; height: 28px; padding: 0; font-size: 12px; }
+  .stripScroll { display: flex; }
+  .stripScroll[hidden] { display: none; }
+  .stripScroll button { display: grid; place-items: center; width: 25px; height: 22px; padding: 0; background: transparent; border: 0; }
+  .stripScroll button svg { width: 14px; height: 14px; }
+  .stripScroll button:disabled { opacity: 0.22; }
+  .placements { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
+  .placements button { border: 0; border-radius: 8px; padding: 7px; background: var(--hover); }
+  .placements button.on { color: var(--accent); background: var(--accent-soft); }
 
   /* ---- popovers --------------------------------------------------------- */
   .pop {
@@ -236,7 +269,7 @@ var DEFAULT_PREFS = {
   ruler: false, rulerState: null,
   bindSelected: false, doubleTapFocus: true, gestures: true, scribbleErase: true,
   takeover: true, surface: 'map',
-  barTop: false, tabletDiagnostics: false
+  barTop: false, barDock: 'vertical', barX: 1, barY: 0.5, tabletDiagnostics: false
 };
 var GRID_STEPS = [40, 64, 100];     // surface units
 var HOLD_MS = 450;                  // pen held still this long → snap to a shape
@@ -312,10 +345,21 @@ function setSlotSize(s, v) {
 // Channel to the add-on: one batch in flight, acked by ink.ack(seq).
 // ===========================================================================
 var seq = 0, inflight = null, queue = [];
+var pageId = /*@@INK_PAGE_ID@@*/ null;
+var leavingPage = false;
 // Tests inject their own transport (scripts/page-test.mjs).
 var transport = window.__inkTransport || function (url) { location.href = url; };
 
 function send(m) {
+  // A single dot on a card is held briefly to distinguish a double tap.
+  // Send it on this surface before a command takes its drawing page away.
+  if (m.t === 'surface' || m.t === 'close' || m.t === 'mnPen') {
+    if (leavingPage) return;
+    if (window.mnTabletFlushEvents) window.mnTabletFlushEvents();
+    if (penId !== null) endPointer({ pointerId: penId, pointerType: 'pen' }, !active);
+    flushHeldTap();
+    leavingPage = true;
+  }
   var last = queue[queue.length - 1];
   if (last && last.t === m.t && m.t === 'view') {
     last.dx += m.dx; last.dy += m.dy; last.s *= m.s; last.cx = m.cx; last.cy = m.cy;
@@ -329,19 +373,19 @@ function send(m) {
 
 function pump() {
   if (inflight || !queue.length) return;
-  inflight = { seq: ++seq, msgs: queue, at: Date.now() };
+  var url = 'mnink://m?' + encodeURIComponent(JSON.stringify({ page: pageId, seq: ++seq, msgs: queue }));
+  inflight = { seq: seq, msgs: queue, url: url, at: Date.now() };
   queue = [];
-  transport('mnink://m?' + encodeURIComponent(JSON.stringify({ seq: inflight.seq, msgs: inflight.msgs })));
+  transport(url);
 }
 
 setInterval(function () {
   // A lost navigation would stall the channel; resend (the add-on ignores duplicates).
   if (inflight && Date.now() - inflight.at > 1500) {
-    var msgs = inflight.msgs;
-    inflight = null;
-    seq--;
-    queue = msgs.concat(queue);
-    pump();
+    // The add-on may already have applied this sequence. Newer strokes must
+    // receive a fresh sequence once the acknowledgement reaches this page.
+    inflight.at = Date.now();
+    transport(inflight.url);
   }
 }, 300);
 
@@ -390,12 +434,18 @@ var W = 0, H = 0, DPR = 1;
 function resize() {
   DPR = window.devicePixelRatio || 1;
   W = window.innerWidth; H = window.innerHeight;
-  [gridCv, cv].forEach(function (c) { c.width = Math.round(W * DPR); c.height = Math.round(H * DPR); });
+  // In Catalyst, 100vh can include a window inset excluded from innerHeight.
+  // Match the display size to the CSS pixels used by pen events and the bitmap.
+  [gridCv, cv].forEach(function (c) {
+    c.style.width = W + 'px'; c.style.height = H + 'px';
+    c.width = Math.round(W * DPR); c.height = Math.round(H * DPR);
+  });
   gg.setTransform(DPR, 0, 0, DPR, 0, 0);
   g.setTransform(DPR, 0, 0, DPR, 0, 0);
   if (!ruler) ruler = defaultRuler();
   drawGrid();
   draw();
+  layoutVerticalBar();
   if (popover) placePopover();
 }
 window.addEventListener('resize', resize);
@@ -785,6 +835,7 @@ var gest = null;             // { n, cx, cy, d, a }
 var tapInfo = null;          // finger tap tracking for gestures / double tap
 var lastTap = null;          // { t, x, y }
 var penId = null;            // pointer drawing right now
+var hoverLiftTimer = 0;
 var nativeContact = false, inputEpoch = 0;
 var possibleTabletTouch = null;
 var queuedReleases = new Set();
@@ -890,6 +941,7 @@ function consumeTap(x, y) {
 // this DOM dispatch, even if the drawing callback runs a few ms later.
 function onCanvasPointer(type, handle) {
   cv.addEventListener(type, function (e) {
+    if (leavingPage) return;
     if (type === 'pointerdown') {
       queuedReleases.delete(e.pointerId);
       e.preventDefault();
@@ -911,12 +963,14 @@ function onCanvasPointer(type, handle) {
 
 onCanvasPointer('pointerdown', function (e) {
   hidePaste();
+  var input = tabletInput(e);
   if (popover) {
     closePopover();
-    return;
+    // Writing immediately after choosing a nib or colour should use that
+    // choice on the first stroke. A finger tap or mouse click still dismisses.
+    if ((e.pointerType !== 'pen' && input.source !== 'native') || (e.button !== 0 && !input.inverted)) return;
   }
   var x = e.clientX, y = e.clientY;
-  var input = tabletInput(e);
   if (e.pointerType === 'touch' && input.source !== 'native') {
     if (penId !== null || isPalm(e)) { palms.add(e.pointerId); return; } // palm while / right after writing
     possibleTabletTouch = e.isPrimary && !touches.size && window.mnTabletDispatchEvent ? e : null;
@@ -938,7 +992,7 @@ onCanvasPointer('pointerdown', function (e) {
 function beginDrawingContact(e, input) {
   var x = e.clientX, y = e.clientY;
   possibleTabletTouch = null;
-  if (penId !== null) endPointer({pointerId: penId, pointerType: 'pen'}, true);
+  if (penId !== null) endPointer({pointerId: penId, pointerType: 'pen'}, !hoverLiftTimer);
   if (input.pressure !== null) {
     penAt = performance.now();
     rejectTouches();
@@ -1001,11 +1055,17 @@ onCanvasPointer('pointermove', function (e, coalesced, forecast) {
     if (penId === null) schedule();
   }
   if (e.pointerId !== penId) return;
-  if (!e.buttons && !(window.mnTabletContactAtEvent && window.mnTabletContactAtEvent(e))) {
-    // A lost mouse-up followed by hover must never extend an eraser gesture.
-    endPointer(e, true);
+  if (!e.buttons && !(active && e.pointerType === 'pen' && e.pressure > 0) &&
+      !(window.mnTabletContactAtEvent && window.mnTabletContactAtEvent(e))) {
+    // Catalyst can briefly clear both buttons and pressure during a stroke.
+    // Ignore those coordinates and allow the tip to resume. If the up event
+    // was really lost, finish only the sampled ink. Erasing stops immediately.
+    if (!active) endPointer(e, true);
+    else if (!hoverLiftTimer) hoverLiftTimer = setTimeout(function () { endPointer(e, false); }, 80);
     return;
   }
+  clearTimeout(hoverLiftTimer);
+  hoverLiftTimer = 0;
   if (rulerDrag) {
     if (rulerDrag.mode === 'move') {
       ruler.x = rulerDrag.rx + (x - rulerDrag.x0);
@@ -1069,6 +1129,8 @@ function endPointer(e, cancelled) {
   }
   if (e.pointerType === 'pen') penAt = performance.now();
   if (e.pointerId !== penId) return;
+  clearTimeout(hoverLiftTimer);
+  hoverLiftTimer = 0;
   penId = null;
   nativeContact = false;
   predicted = [];
@@ -1088,10 +1150,15 @@ function cancelCanvasContact() {
   queuedReleases.clear();
   if (penId !== null) endPointer({pointerId: penId, pointerType: 'pen'}, true);
 }
-window.mnTabletCancelContact = function () {
+window.mnTabletCancelContact = function (lifted) {
   // A missing helper may reconnect repeatedly during an ordinary mouse drag.
   // Only a stroke actually sourced from the helper depends on its connection.
-  if (nativeContact) cancelCanvasContact();
+  if (nativeContact) {
+    // macOS can report a physical tip-up and proximity exit before WebKit
+    // delivers pointerup. Finish those captured samples exactly once.
+    if (lifted && active) endPointer({ pointerId: penId, pointerType: 'pen' }, false);
+    else cancelCanvasContact();
+  }
 };
 window.addEventListener('blur', cancelCanvasContact);
 document.addEventListener('visibilitychange', function () { if (document.hidden) cancelCanvasContact(); });
@@ -1620,16 +1687,123 @@ function savePrefs() {
   prefsTimer = setTimeout(function () { send({ t: 'prefs', prefs: prefs }); }, 250);
 }
 
+var macToolbar = false;
+var grip = el('button', 'grip', ICONS.grip);
+var toolStrip = el('div', 'barTools');
+var stripScroll = el('div', 'stripScroll');
+stripScroll.hidden = true;
+[-1, 1].forEach(function (dir) {
+  var chevron = el('button', '', SVG(dir < 0 ? '<path d="m6 15 6-6 6 6"/>' : '<path d="m6 9 6 6 6-6"/>'));
+  chevron.title = dir < 0 ? '向上滚动工具栏' : '向下滚动工具栏';
+  tap(chevron, function () { toolStrip.scrollBy(0, dir * Math.max(34, toolStrip.clientHeight - 34)); });
+  stripScroll.appendChild(chevron);
+});
+var doneButton = el('button', 'done');
+doneButton.textContent = '完成';
+tap(doneButton, function () { send({ t: 'close' }); });
+bar.append(grip, toolStrip, stripScroll, doneButton);
+function updateScrollButtons() {
+  stripScroll.firstElementChild.disabled = toolStrip.scrollTop <= 1;
+  stripScroll.lastElementChild.disabled = toolStrip.scrollTop + toolStrip.clientHeight >= toolStrip.scrollHeight - 1;
+}
+toolStrip.addEventListener('scroll', function () {
+  updateScrollButtons();
+  if (popover) placePopover();
+});
+
+function dock() {
+  if (!macToolbar) return prefs.barTop ? 'top' : 'bottom';
+  return prefs.barDock === 'top' || prefs.barDock === 'bottom' ? prefs.barDock : 'vertical';
+}
+
+function safeVerticalArea() {
+  var top = toolbarInsets ? toolbarInsets.top : 8;
+  var bottom = toolbarInsets ? toolbarInsets.bottom : 8;
+  // Leave enough room to scroll at least one button even in a very short pane.
+  var scale = Math.min(1, Math.max(0, H - 112) / Math.max(1, top + bottom));
+  var rightInset = toolbarInsets && toolbarInsets.right || 8;
+  return { top: Math.ceil(top * scale), bottom: H - Math.ceil(bottom * scale), right: W - rightInset };
+}
+
+function layoutVerticalBar(position) {
+  if (!bar || dock() !== 'vertical') return;
+  var safe = safeVerticalArea();
+  bar.style.maxHeight = (safe.bottom - safe.top) + 'px';
+  var fullStripHeight = toolStrip.clientHeight + (stripScroll.hidden ? 0 : stripScroll.offsetHeight + 1);
+  stripScroll.hidden = toolStrip.scrollHeight <= fullStripHeight + 1;
+  updateScrollButtons();
+  var dx = Math.max(0, safe.right - bar.offsetWidth - 8);
+  var dy = Math.max(0, safe.bottom - safe.top - bar.offsetHeight);
+  var x = position ? position.x - 8 : prefs.barX * dx;
+  var y = position ? position.y - safe.top : prefs.barY * dy;
+  x = Math.max(0, Math.min(dx, x)); y = Math.max(0, Math.min(dy, y));
+  bar.style.left = Math.round(8 + x) + 'px';
+  bar.style.top = Math.round(safe.top + y) + 'px';
+  if (position) {
+    if (dx) prefs.barX = x / dx;
+    if (dy) prefs.barY = y / dy;
+  }
+}
+
+function savePlacement() {
+  clearTimeout(prefsTimer);
+  send({ t: 'prefs', prefs: prefs });
+}
+
+var barDrag = null, suppressGripClick = false;
+grip.addEventListener('pointerdown', function (e) {
+  suppressGripClick = false;
+  if (dock() !== 'vertical' || e.button !== 0 || barDrag) return;
+  var bounds = bar.getBoundingClientRect();
+  barDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: bounds.left, top: bounds.top,
+    initialX: prefs.barX, initialY: prefs.barY, moved: false };
+  grip.setPointerCapture(e.pointerId);
+});
+grip.addEventListener('pointermove', function (e) {
+  if (!barDrag || barDrag.id !== e.pointerId) return;
+  var dx = e.clientX - barDrag.x, dy = e.clientY - barDrag.y;
+  if (!barDrag.moved && Math.hypot(dx, dy) < 4) return;
+  closePopover();
+  barDrag.moved = true;
+  layoutVerticalBar({ x: barDrag.left + dx, y: barDrag.top + dy });
+});
+function finishBarDrag(e) {
+  if (!barDrag || barDrag.id !== e.pointerId) return;
+  suppressGripClick = barDrag.moved;
+  if (e.type !== 'pointerup') {
+    prefs.barX = barDrag.initialX; prefs.barY = barDrag.initialY;
+    layoutVerticalBar();
+  } else if (barDrag.moved) savePlacement();
+  barDrag = null;
+}
+['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (type) {
+  grip.addEventListener(type, finishBarDrag);
+});
+tap(grip, function (e) {
+  if (suppressGripClick && e.detail) { suppressGripClick = false; return; }
+  if (macToolbar) togglePopover('placement', grip);
+  else { prefs.barTop = !prefs.barTop; savePlacement(); closePopover(); renderBar(); }
+});
+grip.addEventListener('keydown', function (e) {
+  var deltas = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  if (dock() !== 'vertical' || !deltas[e.key]) return;
+  e.preventDefault();
+  closePopover();
+  var rect = bar.getBoundingClientRect(), delta = deltas[e.key], step = e.shiftKey ? 48 : 12;
+  layoutVerticalBar({ x: rect.left + step * delta[0], y: rect.top + step * delta[1] });
+  savePlacement();
+});
+
 function renderBar() {
-  var oldTools = bar.querySelector('.barTools'), offset = oldTools ? oldTools.scrollLeft : 0;
-  bar.innerHTML = '';
-  bar.className = prefs.barTop ? 'top' : '';
-  var grip = el('button', 'grip', ICONS.grip);
-  grip.title = '移到' + (prefs.barTop ? '底部' : '顶部');
-  tap(grip, function () { prefs.barTop = !prefs.barTop; savePrefs(); closePopover(); renderBar(); showSelBar(); });
-  bar.appendChild(grip);
-  var tools = el('div', 'barTools');
-  bar.appendChild(tools);
+  var tools = toolStrip, x = tools.scrollLeft, y = tools.scrollTop, placement = dock();
+  tools.replaceChildren();
+  bar.className = placement;
+  if (placement !== 'vertical') {
+    stripScroll.hidden = true;
+    bar.style.removeProperty('max-height'); bar.style.removeProperty('left'); bar.style.removeProperty('top');
+  }
+  grip.title = !macToolbar ? '移到' + (prefs.barTop ? '底部' : '顶部') : placement === 'vertical'
+    ? '拖动或用方向键移动工具栏，点按选择位置' : '选择工具栏位置';
 
   if (surfaces.map && surfaces.doc) {
     var sw = el('div', 'surf');
@@ -1774,11 +1948,10 @@ function renderBar() {
   tap(r, function () { send({ t: 'redo' }); });
   tools.appendChild(r);
 
-  var done = el('button', 'done');
-  done.textContent = '完成';
-  tap(done, function () { send({ t: 'close' }); });
-  bar.appendChild(done);
-  tools.scrollLeft = offset;
+  layoutVerticalBar();
+  tools.scrollLeft = x;
+  tools.scrollTop = y;
+  updateScrollButtons();
 }
 
 function layerName(id) {
@@ -1801,10 +1974,31 @@ function setToolbarInsets(insets) {
     style.removeProperty('--ink-bar-top');
     style.removeProperty('--ink-bar-bottom');
   }
+  layoutVerticalBar();
   if (popover) placePopover();
 }
 
 var POPS = {
+  placement: function () {
+    var n = el('div'); n.style.width = '180px';
+    n.appendChild(h4('工具栏位置'));
+    var choices = el('div', 'placements');
+    [['left', '左侧'], ['right', '右侧'], ['top', '顶部'], ['bottom', '底部']].forEach(function (choice) {
+      var side = choice[0];
+      var selected = dock() === side || (dock() === 'vertical' && prefs.barX === (side === 'left' ? 0 : side === 'right' ? 1 : -1));
+      var b = el('button', selected ? 'on' : '');
+      b.textContent = choice[1]; b.setAttribute('aria-pressed', String(selected));
+      tap(b, function () {
+        if (side === 'left' || side === 'right') {
+          prefs.barDock = 'vertical'; prefs.barX = side === 'left' ? 0 : 1; prefs.barY = 0.5;
+        } else prefs.barDock = side;
+        savePlacement(); closePopover(); renderBar(); grip.focus();
+      });
+      choices.appendChild(b);
+    });
+    n.appendChild(choices);
+    return n;
+  },
   slot: function () { return buildSlotPop(); },
   shape: function () { return buildShapePop(); },
   eraser: function () { return buildEraserPop(); },
@@ -1835,16 +2029,26 @@ function openPop(key, anchor, node) {
 
 function placePopover() {
   var node = popover.node, a = popover.anchor.getBoundingClientRect(), bb = bar.getBoundingClientRect();
+  if (dock() === 'vertical') {
+    var safe = safeVerticalArea();
+    node.style.maxHeight = Math.max(24, safe.bottom - safe.top) + 'px';
+    node.style.maxWidth = Math.max(0, safe.right - 8) + 'px';
+    var toLeft = bb.left - 8 >= safe.right - bb.right;
+    var x = toLeft ? bb.left - node.offsetWidth - 8 : bb.right + 8;
+    node.style.left = Math.max(8, Math.min(safe.right - node.offsetWidth, x)) + 'px';
+    node.style.top = Math.max(safe.top, Math.min(safe.bottom - node.offsetHeight, a.top + a.height / 2 - node.offsetHeight / 2)) + 'px';
+    return;
+  }
   var minY = toolbarInsets ? toolbarInsets.top : 8;
   var maxY = H - (toolbarInsets ? toolbarInsets.bottom : 8);
-  var fromBar = prefs.barTop ? bb.bottom + 10 : bb.top - 10;
-  var space = prefs.barTop ? maxY - fromBar : fromBar - minY;
-  if (space < 48) space = prefs.barTop ? H - fromBar - 8 : fromBar - 8;
+  var onTop = dock() === 'top', fromBar = onTop ? bb.bottom + 10 : bb.top - 10;
+  var space = onTop ? maxY - fromBar : fromBar - minY;
+  if (space < 48) space = onTop ? H - fromBar - 8 : fromBar - 8;
   node.style.maxHeight = Math.max(24, space) + 'px';
   var w = node.offsetWidth;
   var left = Math.max(8, Math.min(W - w - 8, a.left + a.width / 2 - w / 2));
   node.style.left = left + 'px';
-  node.style.top = Math.max(8, prefs.barTop ? fromBar : fromBar - node.offsetHeight) + 'px';
+  node.style.top = Math.max(8, onTop ? fromBar : fromBar - node.offsetHeight) + 'px';
 }
 
 // Rebuild the open popover in place (after a setting inside it changed).
@@ -2319,6 +2523,7 @@ window.ink = {
   },
   init: function (o) {
     merge(o.prefs);
+    macToolbar = !!o.macHost;
     setToolbarInsets(o.toolbarInsets);
     tabletReadout.hidden = !prefs.tabletDiagnostics;
     if (o.view) {

@@ -121,6 +121,7 @@
     pending.push({event: event, deliver: deliver, deadline: performance.now() + maxWait});
     drain(false);
   };
+  window.mnTabletFlushEvents = function () { drain(true); };
 
   function reset(discardPending) {
     clearTimeout(deliveryTimer);
@@ -128,13 +129,16 @@
     // tip's down. Finish only the old gesture against its old samples.
     var nextDown = pending.findIndex(function (item) { return item.event.type === 'pointerdown'; });
     var nextGesture = !discardPending && nextDown >= 0 ? pending.splice(nextDown) : [];
-    if (!discardPending && (!stroke || !stroke.start ||
+    var lifted = !!(stroke && stroke.start && samples.some(function (s) {
+      return s.sequence === stroke.start.sequence && s.phase === 'up';
+    }));
+    if (!discardPending && (lifted || !stroke || !stroke.start ||
         pending.some(function (item) { return item.event.type === 'pointerup'; }))) drain(true);
     pending.length = 0;
     samples.length = 0;
     usedSequence = sequence;
     stroke = null;
-    if (window.mnTabletCancelContact) window.mnTabletCancelContact();
+    if (window.mnTabletCancelContact) window.mnTabletCancelContact(!discardPending && lifted);
     // A hidden page discards queued gestures. Switching from the tablet to an
     // actual mouse still delivers the new mouse's first click.
     if (nextGesture.length) { pending = nextGesture; drain(false); }

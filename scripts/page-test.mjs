@@ -111,6 +111,58 @@ const harness = `<script>
     bar.style.maxWidth = ''; bar.querySelector('.barTools').scrollLeft = 0;
     ink.toolbarInsets(null);
   });
+  later(50, function () {
+    var shortPane = { top: 120, bottom: 112 };
+    function openSurface(kind, saved) {
+      ink.init({ macHost: true, prefs: saved, toolbarInsets: shortPane, surface: kind, surfaces: { map: true, doc: true } });
+    }
+    function drag(type, x, y) {
+      grip.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 11, pointerType: 'pen',
+        clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1 }));
+    }
+    openSurface('doc', { barTop: true }); // older macOS prefs still get the vertical default
+    var rect = bar.getBoundingClientRect(), done = doneButton.getBoundingClientRect();
+    out.verticalDock = rect.right === W - 8 && rect.top >= shortPane.top && rect.bottom <= H - shortPane.bottom &&
+      done.bottom <= rect.bottom && toolStrip.scrollHeight > toolStrip.clientHeight;
+    stripScroll.lastElementChild.click();
+    out.penScroll = !stripScroll.hidden && toolStrip.scrollTop > 0;
+    toolStrip.scrollTop = toolStrip.scrollHeight;
+    toolBtn('settings').click();
+    var menu = popover.node.getBoundingClientRect();
+    out.verticalMenu = menu.right <= rect.left - 7 && menu.top >= shortPane.top && menu.bottom <= H - shortPane.bottom;
+    closePopover();
+    drag('pointerdown', rect.left + 15, rect.top + 10);
+    drag('pointermove', 20, 0);
+    drag('pointerup', 20, 0);
+    grip.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }));
+    var moved = bar.getBoundingClientRect(), saved = JSON.parse(JSON.stringify(prefs));
+    openSurface('map', saved);
+    out.dragPersisted = moved.left === 8 && bar.getBoundingClientRect().left === 8 && !popover;
+    grip.click();
+    menu = popover.node.getBoundingClientRect();
+    out.leftDockMenu = menu.left >= moved.right + 7;
+    Array.from(popover.node.querySelectorAll('button')).find(function (b) { return b.textContent === '顶部'; }).click();
+    out.dockChoice = dock() === 'top' && bar.getBoundingClientRect().top === shortPane.top;
+    grip.click();
+    Array.from(popover.node.querySelectorAll('button')).find(function (b) { return b.textContent === '右侧'; }).click();
+    grip.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    out.keyboardDock = bar.getBoundingClientRect().right === W - 20;
+    var beforeCancel = bar.getBoundingClientRect();
+    drag('pointerdown', beforeCancel.left + 15, beforeCancel.top + 10);
+    drag('pointermove', 25, 30);
+    drag('pointercancel', 25, 30);
+    out.cancelDock = bar.getBoundingClientRect().right === beforeCancel.right;
+    ink.toolbarInsets({ top: shortPane.top, bottom: shortPane.bottom, right: 74 });
+    drag('pointerdown', grip.getBoundingClientRect().left + 12, rect.top + 10);
+    drag('pointermove', W + 200, rect.top + 10);
+    drag('pointerup', W + 200, rect.top + 10);
+    out.rightClamped = bar.getBoundingClientRect().right === W - 74 && prefs.barX === 1;
+    ink.toolbarInsets({ top: shortPane.top, bottom: shortPane.bottom, right: 42 });
+    out.rightResized = bar.getBoundingClientRect().right === W - 42;
+    ink.toolbarInsets({ top: shortPane.top, bottom: shortPane.bottom, right: 8 });
+    out.innerPaneDock = bar.getBoundingClientRect().right === W - 8;
+    ink.init({ macHost: false, prefs: { barTop: false }, surface: 'map', surfaces: { map: true, doc: true } });
+  });
   later(50, function () { stroke([[300, 300], [320, 310], [340, 330], [360, 320], [380, 300], [400, 310]]); });
   // 2. user's √ (auto-tidied)
   later(50, function () { stroke(RAD[1].map(function (p) { return [p[0] + 200, p[1] - 100]; })); });
@@ -339,6 +391,67 @@ const harness = `<script>
     out.eraseFurthest = Math.max.apply(null, xs);
     out.cancelStrokes = msgs.filter(function (m) { return m.t === 'stroke'; }).map(function (m) { return m.sim; });
   });
+  later(50, function () {
+    out.liftStart = __sent.length;
+    function pen(type, x, buttons, pressure) {
+      cv.dispatchEvent(new PointerEvent(type, { pointerId: 96, pointerType: 'pen', clientX: x, clientY: 420,
+        button: 0, buttons: buttons, pressure: pressure, bubbles: true }));
+    }
+    pen('pointerdown', 100, 1, 0.2);
+    pen('pointermove', 120, 0, 0.6); // a real contact despite a missing button bit
+    pen('pointermove', 680, 0, 0);   // one ambiguous sample mid-stroke
+    pen('pointermove', 130, 1, 0.4);
+    pen('pointermove', 700, 0, 0);   // hover delivered ahead of pointerup
+    pen('pointerup', 700, 0, 0);
+    var lookup = window.mnTabletSampleForEvent;
+    window.mnTabletSampleForEvent = function () { return { pressure: 0.4, eraser: false, contact: true }; };
+    pen('pointerdown', 160, 1, 0.3);
+    pen('pointermove', 182, 1, 0.6);
+    window.mnTabletCancelContact(true); // paired bridge observed a tip-up before proximity exit
+    pen('pointerup', 184, 0, 0);
+    window.mnTabletSampleForEvent = lookup;
+  });
+  var realTransport, retryBatches;
+  later(70, function () {
+    out.liftPaths = __sent.slice(out.liftStart).filter(function (m) { return m.t === 'stroke'; })
+      .map(function (m) { return m.pts.filter(function (_, i) { return i % 3 === 0; }); });
+    out.popupStrokeStart = __sent.length;
+    var lookup = window.mnTabletSampleForEvent;
+    ['pen', 'tablet mouse', 'mouse', 'touch'].forEach(function (kind) {
+      openPop('slot', toolBtn('pen1'), buildSlotPop());
+      window.mnTabletSampleForEvent = function () {
+        return kind === 'tablet mouse' ? { pressure: 0.55, eraser: false, contact: true } : null;
+      };
+      stroke([[180, 420], [202, 430]], kind === 'tablet mouse' ? 'mouse' : kind);
+      if (popover) throw new Error('The drawing contact did not dismiss the popover');
+    });
+    window.mnTabletSampleForEvent = lookup;
+  });
+  later(70, function () {
+    out.popupStrokes = __sent.slice(out.popupStrokeStart).filter(function (m) { return m.t === 'stroke'; }).length;
+    realTransport = transport;
+    retryBatches = [];
+    transport = function (url) {
+      retryBatches.push(JSON.parse(decodeURIComponent(url.slice(url.indexOf('?') + 1))));
+      if (retryBatches.length > 1) realTransport(url);
+    };
+    stroke([[100, 530], [125, 540]]);
+    stroke([[200, 530], [225, 540]]);
+  });
+  later(2000, function () {
+    transport = realTransport;
+    out.retryStable = retryBatches.length === 3 &&
+      JSON.stringify(retryBatches[0]) === JSON.stringify(retryBatches[1]) &&
+      retryBatches[2].seq === retryBatches[1].seq + 1 &&
+      retryBatches[2].msgs.length === 1 && retryBatches[2].msgs[0].pts[0] === 200;
+    out.heldSwitchStart = __sent.length;
+    stroke([[600, 600], [600.5, 600.5]], 'pen');
+    out.heldBeforeSwitch = !!heldTap;
+    send({ t: 'surface', kind: 'doc' });
+  });
+  later(30, function () {
+    out.heldSwitch = __sent.slice(out.heldSwitchStart).map(function (m) { return m.t; });
+  });
   run();
 })();
 </script>`;
@@ -385,10 +498,19 @@ if (shot) {
   if (scenario === 'full') {
     assert.equal(result.bottomLayout, true);
     assert.equal(result.topLayout, true);
+    for (const key of ['verticalDock', 'penScroll', 'verticalMenu', 'dragPersisted', 'leftDockMenu', 'dockChoice',
+      'keyboardDock', 'cancelDock', 'rightClamped', 'rightResized', 'innerPaneDock']) {
+      assert.equal(result[key], true, key);
+    }
     assert.equal(result.afterInvert, 'pen1');
     assert.equal(result.tabletErases, 6);
     assert.equal(result.cancelErases, 5);
     assert.equal(result.eraseFurthest, 240);
+    assert.deepEqual(result.liftPaths, [[100, 120, 130], [160, 182]]);
+    assert.equal(result.popupStrokes, 2);
+    assert.equal(result.retryStable, true);
+    assert.equal(result.heldBeforeSwitch, true);
+    assert.deepEqual(result.heldSwitch, ['stroke', 'surface']);
     assert.deepEqual(result.cancelStrokes, [true]);
     assert.match(result.tabletReadout, /Web mouse 0\.50 · native 0\.10–0\.90/);
     assert.match(result.catalystReadout, /Web pen 0\.07 · native 0\.10–0\.90/);

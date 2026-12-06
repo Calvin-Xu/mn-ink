@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.5 — 2026-12-06 · macOS tablet fork
+
+- Keep the captured ink when the stylus lifts, including when WebKit reports a hover before pen-up. Preserve queued strokes across message retries and pane switches.
+- Align the saved vector stroke with the live drawing canvas on the PDF and mind map.
+- The macOS toolbar opens vertically on the right. Drag the dotted grip to reposition it or click the grip to dock it to an edge.
+
 ## v0.5.4 — 2026-12-06 · macOS tablet fork
 
 - Fountain Pen and other pressure brushes use the tablet's native pressure when MarginNote 5 identifies the stylus as a pen. Flipping the stylus temporarily activates the rear eraser.

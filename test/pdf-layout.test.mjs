@@ -65,6 +65,79 @@ test('recycled pages do not move ink onto the decoration or a different document
   assert.equal(world.inkFindDoc(study), null);
 });
 
+test('pen preview and native path agree through web view insets and zoom on either surface', () => {
+  const { world, study, canvas } = documentLayout();
+  const content = view('WKContentView', 0, 0, 960, 984);
+  const web = view('MNUWebView', 0, 0, 960, 1012, [
+    view('WKWebView', 0, 0, 960, 1012, [view('WKScrollView', 0, 0, 960, 1012, [content])])
+  ]);
+  for (const kind of ['doc', 'map']) {
+    const ctx = kind === 'doc' ? world.inkFindDoc(study) : { kind, canvas, host: study.readerController.currentDocumentController.view };
+    world.INK_UI = { web, surface: kind };
+    const scale = kind === 'doc' ? 1 : 0.106521598995;
+    const x = kind === 'doc' ? 0 : -66337.5, y = kind === 'doc' ? 13.5 : -66319.5;
+    canvas.convertRectToView = (r, target) => {
+      assert.equal(target, content);
+      return { x: x + r.x * scale, y: y + r.y * scale, width: r.width * scale, height: r.height * scale };
+    };
+    const v = world.inkView({ active: ctx });
+    const screen = [170, 215], at = world.inkToCanvas(v, ...screen);
+    assert.ok(Math.abs(at[0] * scale + x - screen[0]) < 1e-8);
+    assert.ok(Math.abs(at[1] * scale + y - screen[1]) < 1e-8);
+    const anchors = kind === 'doc' ? { 'page:fixture:0': {x: 8, y: 11, w: 900, h: 700, s: 0.9} } :
+      { card: {x: 623550, y: 624100, w: 600, h: 1600, s: 1} };
+    world.INK_SURF[kind] = {place: anchors};
+    const stroke = world.inkMakeStroke({id: 's', w: 4 / v.z}, [...at, 0.17], ctx, v);
+    const [saved] = world.inkAbsPoints(stroke, anchors[stroke.a]);
+    assert.ok(Math.abs(saved[0] * scale + x - screen[0]) < 0.01);
+    assert.ok(Math.abs(saved[1] * scale + y - screen[1]) < 0.01);
+    assert.equal(saved[2], 0.17);
+  }
+});
+
+test('a visible PDF page remains writable while the reader index changes or its midpoint leaves the page', () => {
+  const { world, study, canvas, scroll, pages, doc } = documentLayout();
+  const ctx = world.inkFindDoc(study);
+  const initial = world.inkDocPlaces(ctx); // a pen stroke before the next timer tick
+  assert.equal(world.inkPickPage(initial, 100, 800), 'page:fixture:1');
+  const fourth = view('PDFPageScrollView', 0, 1470.1, 960, 280);
+  canvas.subviews = [pages[2], fourth];
+  // Midpoint already below the last page, and its index hasn't caught up.
+  scroll.bounds.y = 1350;
+  doc.currPageIndex = 1;
+  assert.equal(world.inkPickPage(world.inkDocPlaces(ctx), 150, 1500), 'page:fixture:3');
+  doc.currPageIndex = 3;
+  assert.equal(world.inkPickPage(world.inkDocPlaces(ctx), 150, 1500), 'page:fixture:3');
+  // A reflow invalidates inferred indices. No stale position is reused.
+  canvas.bounds.height += 260;
+  canvas.subviews = [view('PDFPageScrollView', 0, 1490, 960, 110)];
+  assert.deepEqual(Object.keys(world.inkDocPlaces(ctx)), []);
+});
+
+test('PDF page mapping spans ordinary gutters and stops at missing recycled pages', () => {
+  const { world, study, canvas, scroll, doc } = documentLayout();
+  const ctx = world.inkFindDoc(study);
+  canvas.subviews = [800, 1110, 2200, 2510].map(y => view('PDFPageScrollView', 0, y, 960, 300));
+  doc.currPageIndex = 8;
+  scroll.bounds.y = 2200;
+  scroll.bounds.height = 400;
+  world.inkDocPlaces(ctx);
+  const mapped = world.inkDocPlaces(ctx);
+  assert.deepEqual(Object.keys(mapped), ['page:fixture:8', 'page:fixture:9']);
+  assert.equal(world.inkPickPage(mapped, 10, 2520), 'page:fixture:9');
+  assert.equal(world.inkPickPage(mapped, 10, 1120), null);
+});
+
+test('a fixed single-page frame can be reused for a new page without reusing its ink', () => {
+  const { world, study, canvas, doc } = documentLayout();
+  const ctx = world.inkFindDoc(study);
+  canvas.subviews = [view('PDFPageScrollView', 0, 0, 960, 1012)];
+  assert.ok(world.inkDocPlaces(ctx)['page:fixture:0']);
+  doc.currPageIndex = 5;
+  assert.equal(world.inkDocPlaces(ctx)['page:fixture:0'], undefined);
+  assert.deepEqual(Object.keys(world.inkDocPlaces(ctx)), ['page:fixture:5']);
+});
+
 test('unmapped gaps, unsupported spreads, and out-of-page moves do not reuse stale rows', () => {
   const { world, study, pages } = documentLayout();
   const ctx = world.inkFindDoc(study);

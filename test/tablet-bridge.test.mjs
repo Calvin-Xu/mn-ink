@@ -42,7 +42,9 @@ function fixture() {
       read.push(sample ? [sample.pressure, sample.eraser] : null);
     });
   }
-  return { advance, packet, pointer, read };
+  const resets = [];
+  window.mnTabletCancelContact = lifted => resets.push(lifted);
+  return { advance, packet, pointer, read, resets, reset: () => message({ reset: true }) };
 }
 
 for (const kind of ['pen', 'mouse', 'touch']) {
@@ -90,4 +92,15 @@ test('a second finger cannot displace the matched pen', () => {
   b.advance(8); b.pointer('down', 'touch', 2, false); b.pointer('up', 'touch', 2, false, 0);
   b.packet('move', 8, 0.8, true); b.pointer('move', 'pen');
   assert.deepEqual(b.read, [[0.2, true], null, null, [0.8, true]]);
+});
+test('proximity exit distinguishes a confirmed tip-up from an interrupted stroke', () => {
+  for (const lifted of [false, true]) {
+    const b = fixture();
+    b.packet('down', 0, 0.1); b.pointer('down', 'pen');
+    b.advance(6); b.packet('move', 6, 0.8); b.pointer('move', 'pen');
+    b.advance(12);
+    if (lifted) b.packet('up', 12, 0);
+    b.reset();
+    assert.deepEqual(b.resets, [lifted]);
+  }
 });

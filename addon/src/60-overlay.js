@@ -54,9 +54,11 @@ function inkOpenOverlay(addon, wanted) {
   web.delegate = delegate;
   ctx.host.superview.insertSubviewAboveSubview(web, ctx.host);
   var macHost = Application.sharedInstance().osType === 2;
-  INK_UI = { web: web, delegate: delegate, addon: addon, lastSeq: 0, surface: surface,
+  INK_UI = { web: web, delegate: delegate, addon: addon, pageId: inkNewId(), lastSeq: 0, surface: surface,
     macCapsule: macHost && parseInt(inkApp().appVersion, 10) >= 5 };
-  web.loadHTMLStringBaseURL(INK_PAGE_HTML.replace('/*@@TABLET_HOST@@*/ true', String(macHost)), null);
+  var html = INK_PAGE_HTML.replace('/*@@TABLET_HOST@@*/ true', String(macHost))
+    .replace('/*@@INK_PAGE_ID@@*/ null', JSON.stringify(INK_UI.pageId));
+  web.loadHTMLStringBaseURL(html, null);
   inkGuardMNPen(addon);
   inkRefreshButton(addon);
   inkMarkMNPens();
@@ -114,7 +116,8 @@ function inkLayoutOverlay(addon) {
   INK_UI.web.frame = views.active.host.frame;
   if (INK_UI.macCapsule) {
     var insets = inkToolbarInsets(INK_UI.web);
-    if (!INK_UI.insets || INK_UI.insets.top !== insets.top || INK_UI.insets.bottom !== insets.bottom) {
+    if (!INK_UI.insets || INK_UI.insets.top !== insets.top || INK_UI.insets.bottom !== insets.bottom ||
+        INK_UI.insets.right !== insets.right) {
       INK_UI.insets = insets;
       inkCall('toolbarInsets', insets);
     }
@@ -123,18 +126,20 @@ function inkLayoutOverlay(addon) {
 
 // MN5's floating header and tool capsule, including their grab handles, occupy
 // about 105 points at the top and 100 at the bottom of the Mac study window.
-// A split or embedded drawing pane may already clear either row.
+// The floating buttons at mid-right also occupy the outer 74 points. A split
+// or embedded drawing pane may already clear one or more of these edges.
 // Only move the controls; all ink still uses the full-size host coordinate space.
 function inkToolbarInsets(web) {
-  var top = 120, bottom = 112, win = web.window;
+  var top = 120, bottom = 112, right = 74, win = web.window;
   if (win && web.convertRectToView) {
     var pane = web.convertRectToView(web.bounds, win), bounds = win.bounds;
     if (pane && bounds) {
       top -= Math.max(0, pane.y - bounds.y);
       bottom -= Math.max(0, (bounds.y + bounds.height) - (pane.y + pane.height));
+      right -= Math.max(0, (bounds.x + bounds.width) - (pane.x + pane.width));
     }
   }
-  return { top: Math.max(12, Math.ceil(top)), bottom: Math.max(16, Math.ceil(bottom)) };
+  return { top: Math.max(12, Math.ceil(top)), bottom: Math.max(16, Math.ceil(bottom)), right: Math.max(8, Math.ceil(right)) };
 }
 
 function inkJs(code) {
@@ -146,19 +151,23 @@ function inkCall(fn, arg) {
 }
 
 function inkOnPageUrl(url) {
-  if (!INK_UI) return;
+  var ui = INK_UI;
+  if (!ui) return;
   var q = url.indexOf('?');
   if (q < 0) return;
   var data = JSON.parse(decodeURIComponent(url.slice(q + 1)));
-  if (data.seq > INK_UI.lastSeq) {
-    INK_UI.lastSeq = data.seq;
+  // A delayed navigation from the preceding overlay has its own sequence
+  // counter and screen coordinates. Only its originating page can use it.
+  if (data.page !== ui.pageId) return;
+  if (data.seq > ui.lastSeq) {
     var onlyView = data.msgs.every(function (m) { return m.t === 'view' || m.t === 'move' || m.t === 'xform'; });
     var views = onlyView ? inkFindViews(INK_UI.addon) : inkSync(INK_UI.addon);
     if (!views || !views.active) {
       inkCloseOverlay();
       return;
     }
-    for (var i = 0; i < data.msgs.length && INK_UI; i++) {
+    ui.lastSeq = data.seq;
+    for (var i = 0; i < data.msgs.length && INK_UI === ui; i++) {
       var m = data.msgs[i];
       try {
         inkHandleMsg(views, m);
@@ -168,7 +177,7 @@ function inkOnPageUrl(url) {
       }
     }
   }
-  inkJs('window.ink && ink.ack(' + data.seq + ')');
+  if (INK_UI === ui) inkJs('window.ink && ink.ack(' + data.seq + ')');
 }
 
 function inkPushState(views, opts) {
@@ -210,7 +219,7 @@ function inkHandleMsg(views, m) {
         prefs: inkLoadPrefs(), view: inkViewInfo(views), state: inkHistoryState(), nodes: inkSnapNodes(views),
         surface: INK_UI.surface, surfaces: { map: !!views.map, doc: !!views.doc }, clip: !!(INK_CLIP && INK_CLIP.length),
         storage: INK_STORE && INK_STORE.file ? 'file' : 'notebook', version: INK_VERSION, layers: inkLayersInfo(),
-        cards: cards, toolbarInsets: INK_UI.macCapsule ? inkToolbarInsets(INK_UI.web) : null
+        cards: cards, macHost: inkApp().osType === 2, toolbarInsets: INK_UI.macCapsule ? inkToolbarInsets(INK_UI.web) : null
       });
       break;
     }
@@ -389,9 +398,10 @@ function inkApplyView(views, m) {
   var z = msv.zoomScale;
   if (m.s && m.s !== 1) {
     var nz = Math.max(msv.minimumZoomScale, Math.min(msv.maximumZoomScale, z * m.s));
-    var cx = (m.cx + moff.x) / z, cy = (m.cy + moff.y) / z;
+    var anchor = inkToCanvas(inkSurfView(ctx), m.cx, m.cy);
     msv.setZoomScaleAnimated(nz, false);
-    moff = { x: cx * nz - m.cx, y: cy * nz - m.cy };
+    var projected = inkToScreen(inkSurfView(ctx), anchor[0], anchor[1]);
+    moff = { x: msv.contentOffset.x + projected[0] - m.cx, y: msv.contentOffset.y + projected[1] - m.cy };
   }
   msv.setContentOffsetAnimated({ x: moff.x - (m.dx || 0), y: moff.y - (m.dy || 0) }, false);
 }

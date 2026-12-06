@@ -109,8 +109,23 @@ function inkFindViews(addon) {
   return views;
 }
 
-// Screen (overlay) ↔ surface units: canvas = (screen + o) / z.
+// Screen (drawing page) ↔ native canvas units: canvas = (screen + o) / z.
+// In Catalyst, the WK content can be inset inside the add-on's view, and
+// a mind map can be inset or scaled inside its scroll view's zooming view.
+// Measure the whole transform between the two actual coordinate spaces.
 function inkSurfView(ctx) {
+  var input = ctx.host;
+  if (typeof INK_UI !== 'undefined' && INK_UI && INK_UI.surface === ctx.kind) {
+    var ui = INK_UI;
+    if (!ui.inputView || !ui.inputView.window) ui.inputView = inkFindChild(ui.web, 'WKContentView', 5);
+    input = ui.inputView || ui.web;
+  }
+  if (input && ctx.canvas.convertRectToView) {
+    var r = ctx.canvas.convertRectToView({ x: 0, y: 0, width: 100, height: 100 }, input);
+    if (r && isFinite(r.x) && isFinite(r.y) && r.width > 0 && r.height > 0) {
+      return { ox: -r.x, oy: -r.y, z: r.width / 100 };
+    }
+  }
   if (ctx.kind === 'map') {
     var off = ctx.scroll.contentOffset;
     return { ox: off.x, oy: off.y, z: ctx.scroll.zoomScale };
@@ -337,9 +352,11 @@ function inkMapPlaces(ctx) {
 }
 
 function inkDocPlaces(ctx) {
-  var width = ctx.canvas.bounds.width;
+  var bounds = ctx.canvas.bounds, width = bounds.width;
   var cache = INK_DOC_CACHE[ctx.md5];
-  if (!cache || Math.abs(cache.width - width) > 0.5) cache = INK_DOC_CACHE[ctx.md5] = { width: width, place: {} };
+  if (!cache || cache.width !== width || cache.height !== bounds.height) {
+    cache = INK_DOC_CACHE[ctx.md5] = { width: width, height: bounds.height, place: {} };
+  }
   var pages = (ctx.canvas.subviews || []).filter(function (v) {
     return inkClassName(v) === 'PDFPageScrollView' && !v.hidden;
   }).sort(function (a, b) { return a.frame.y - b.frame.y; });
@@ -352,41 +369,70 @@ function inkDocPlaces(ctx) {
   // currPageIndex lags while scrolling: only trust a layout seen twice in a row.
   var curr = ctx.dc.currPageIndex;
   var sameIndex = cache.index === curr;
-  var stable = cache.lastY === b.y && cache.lastH === b.height && sameIndex;
+  var sameViewport = cache.lastY === b.y && cache.lastH === b.height;
+  var stable = sameViewport && sameIndex;
   cache.lastY = b.y;
   cache.lastH = b.height;
   cache.index = curr;
-  var mid = b.y + b.height / 2 - ctx.canvas.frame.y;
-  var z = inkSurfView(ctx).z;
-  mid = mid / z;
-  var at = -1;
+  // The index is reported for the reader's own viewport. Its midpoint
+  // need not coincide with the midpoint of the web input view.
+  var mid;
+  if (ctx.scroll.convertRectToView) {
+    var viewport = ctx.scroll.convertRectToView(b, ctx.canvas);
+    mid = viewport.y + viewport.height / 2;
+  } else {
+    var z = ctx.canvas.frame.width / width || 1;
+    mid = (b.y + b.height / 2 - ctx.canvas.frame.y) / z + ctx.canvas.bounds.y;
+  }
+  var at = -1, starts = [0];
   for (var i = 0; i < pages.length; i++) {
     var f = pages[i].frame;
-    if (f.width <= 0 || f.height <= 0 || (i && f.y < pages[i - 1].frame.y + pages[i - 1].frame.height - 2)) {
+    var prior = i ? pages[i - 1].frame : null;
+    var gap = prior ? f.y - (prior.y + prior.height) : 0;
+    if (f.width <= 0 || f.height <= 0 || gap < -2) {
       cache.place = {};
       return cache.place; // Unsupported overlapping rows or two-page spread.
     }
+    // Leave room for a small gutter; a larger gap can be a recycled page.
+    if (prior && gap > Math.min(24, Math.min(f.width, prior.width) * 0.025)) starts.push(i);
     if (f.y <= mid && f.y + f.height > mid) at = i;
   }
-  if (!stable || at < 0 || !Number.isInteger(curr) || curr < at) {
-    // While scrolling, render only already identified pages that are still
-    // materialized at exactly the same position with the same dimensions.
-    var known = {}, previous = sameIndex ? cache.place : {};
-    for (var oldKey in previous) {
-      var old = previous[oldKey];
-      if (pages.some(function (page) {
-        var r = page.frame;
-        return r.x === old.x && r.y === old.y && r.width === old.w && r.height === old.h;
-      })) known[oldKey] = old;
+  starts.push(pages.length);
+  // In a continuous vertical layout, a materialized page at the content
+  // origin (or one overlapping the last mapping) identifies its whole run.
+  // This works immediately after a scroll, including when the viewport
+  // midpoint lies below the last page or currPageIndex has not caught up.
+  var indices = [];
+  for (var key in cache.place) {
+    var old = cache.place[key];
+    for (var n = 0; n < pages.length; n++) {
+      var r = pages[n].frame;
+      if (r.x !== old.x || r.y !== old.y || r.width !== old.w || r.height !== old.h) continue;
+      indices[n] = Number(key.slice(key.lastIndexOf(':') + 1));
+      break;
     }
-    cache.place = known;
-    return known;
+  }
+  // In single-page mode the same frame can be reused for a new page
+  // without scrolling the reader. Its old page identity no longer applies.
+  if (sameViewport && !sameIndex && indices[at] != null && indices[at] !== curr) indices = [];
+  for (var run = 0; run < starts.length - 1; run++) {
+    var start = starts[run], end = starts[run + 1], first = null, conflict = false;
+    for (var j = start; j < end; j++) {
+      if (indices[j] == null) continue;
+      var candidate = indices[j] - (j - start);
+      if (first !== null && first !== candidate) conflict = true;
+      first = candidate;
+    }
+    if (!start && Math.abs(pages[0].frame.y - bounds.y) < 0.5 && curr >= 0 && curr < end) first = 0;
+    if (first === null && stable && at >= start && at < end && Number.isInteger(curr)) first = curr - (at - start);
+    if (conflict || first === null || first < 0) continue;
+    for (var k = start; k < end; k++) indices[k] = first + k - start;
   }
   var place = {};
-  for (var j = 0; j < pages.length; j++) {
-    var pf = pages[j].frame;
-    var key = 'page:' + ctx.md5 + ':' + (curr + j - at);
-    place[key] = { x: pf.x, y: pf.y, s: pf.width / 1000, w: pf.width, h: pf.height };
+  for (var p = 0; p < pages.length; p++) {
+    if (indices[p] == null) continue;
+    var pf = pages[p].frame;
+    place['page:' + ctx.md5 + ':' + indices[p]] = { x: pf.x, y: pf.y, s: pf.width / 1000, w: pf.width, h: pf.height };
   }
   cache.place = place;
   return place;
