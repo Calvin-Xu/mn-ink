@@ -63,12 +63,14 @@ console.log(`built ${path.relative(root, out)} (${(js.length / 1024).toFixed(0)}
 if (tablet) {
   const contents = path.join(distDir, 'MN Ink Tablet Bridge.app', 'Contents');
   fs.mkdirSync(path.join(contents, 'MacOS'), { recursive: true });
-  const sources = ['TabletInput.swift', 'NativeHandwriting.swift', 'BridgeServer.swift', 'main.swift'].map(f => path.join(root, 'native', 'macos', f));
+  const sources = ['TabletInput.swift', 'NativeHandwriting.swift', 'NativeMapTransfer.swift', 'BridgeServer.swift', 'main.swift'].map(f => path.join(root, 'native', 'macos', f));
   execFileSync('xcrun', ['swiftc', '-swift-version', '5', '-O', ...sources, '-o', path.join(contents, 'MacOS', 'MNInkTabletBridge')], { stdio: 'inherit' });
   const plist = {
     CFBundleExecutable: 'MNInkTabletBridge', CFBundleIdentifier: 'io.github.calvin-xu.mnink.tabletbridge',
     CFBundleName: 'MN Ink Tablet Bridge', CFBundlePackageType: 'APPL', CFBundleInfoDictionaryVersion: '6.0',
     CFBundleShortVersionString: pkg.version, CFBundleVersion: pkg.version, LSUIElement: true,
+    CFBundleURLTypes: [{ CFBundleURLName: 'io.github.calvin-xu.mnink.tabletbridge.connect',
+      CFBundleURLSchemes: ['mninktabletbridge'], CFBundleTypeRole: 'Viewer' }],
     NSInputMonitoringUsageDescription: 'Read stylus pressure and eraser orientation while you draw in MarginNote.',
     MNInkBridgePort: 38965, MNInkBridgeToken: bridgeToken,
   };

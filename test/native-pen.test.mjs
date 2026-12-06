@@ -33,6 +33,9 @@ function setup(version = 4) {
     inkClassName: v => v.cls || '', inkSync: () => views, inkCloseOverlay() {},
     inkLoadPrefs: () => ({ takeover: world.takeover }), inkLog: assert.fail
   });
+  vm.runInContext(fs.readFileSync(new URL('../addon/src/40-render.js', import.meta.url), 'utf8'), world);
+  world.inkClassName = v => v.cls || '';
+  world.inkSync = () => views;
   vm.runInContext(source, world);
   world.inkFindMapTools = () => world.currentMap;
   world.inkFindDocTools = () => world.currentDoc;
@@ -141,4 +144,162 @@ test('native handwriting handoff uses the requested pane or the shared entry and
   world.inkUseMNPen(addon);
   assert.equal(shared.sent, 1);
   assert.deepEqual(shared.actionsForTargetForControlEvent(addon), []);
+});
+
+function nativeMapFixture(version = 5) {
+  const { world, views } = setup(version);
+  const host = {}, ui = { addon, host, topicId: 'one', surface: 'map', macHost: true, nativeStrokeCapability: true };
+  world.INK_PANES.map = ui;
+  views.topicId = ui.topicId;
+  views.map = { host, scroll: { cls: 'UIScrollView' } };
+  const requests = [];
+  views.sc.setImmersiveMode = id => { requests.push(id); return true; };
+  return { world, ui, views, requests };
+}
+
+test('a paired Mac overlay preserves the active writing canvas before its bridge handshake', () => {
+  const {world, ui, views, requests} = nativeMapFixture();
+  delete ui.nativeStrokeCapability;
+  ui.nativeBridgeBuild = true;
+  views.sc.immersiveMode = true;
+  views.doc = null;
+  views.map.scroll = {cls:'MNHandwritingCanvasView', performSelector(){}, performSelectorWithObject(){}};
+  const pen = button('pen'), hand = button('hand');
+  pen.selected = true;
+  world.INK_MN = {map:{pen, hand}, doc:null};
+  world.inkFindViews = () => views;
+  world.inkRequestClose = () => assert.fail('overlay closed during handshake');
+  assert.equal(world.inkGuardMNPen(addon, false), false);
+  assert.equal(world.inkGuardMNPen(addon, true, views), false);
+  assert.equal(hand.sent, undefined);
+  assert.deepEqual(requests, []);
+  delete views.map.scroll; // A temporary detach does not authorize a switch to Hand.
+  assert.equal(world.inkGuardMNPen(addon, false, views), false);
+  assert.equal(world.inkGuardMNPen(addon, true, views), false);
+  assert.equal(hand.sent, undefined);
+  ui.nativeBridgeBuild = false; // Classic overlay keeps its existing hand action.
+  assert.equal(world.inkGuardMNPen(addon, false, views), true);
+  assert.equal(hand.sent, 1);
+});
+
+test('opening via a host button in a paired Mac build keeps the native pen before either pane mounts', () => {
+  const {world, views} = nativeMapFixture();
+  world.INK_PANES = {};
+  world.INK_PAIRED_TABLET_BUILD = true;
+  let osType = 2;
+  world.inkApp = () => ({appVersion:'5', osType});
+  const pen = button('pen'), hand = button('hand');
+  pen.selected = true;
+  world.INK_MN = {map:{pen, hand}, doc:null};
+  assert.equal(world.inkGuardMNPen(addon, false, views), false);
+  assert.equal(hand.sent, undefined);
+  osType = 1;
+  assert.equal(world.inkGuardMNPen(addon, false, views), true);
+  assert.equal(hand.sent, 1);
+});
+
+test('pairing a PDF without a handwriting canvas leaves a working mind map and shared scene alone', () => {
+  const {world, ui, views, requests} = nativeMapFixture();
+  views.map.handwriting = {cls:'MNHandwritingCanvasView', performSelector(){}, performSelectorWithObject(){}};
+  assert.equal(world.inkEnsureNativeSurface(ui, views), true);
+  const pdf = {surface:'doc', addon, host:{}, macHost:true, nativeStrokeCapability:true, md5:'pdf', topicId:ui.topicId};
+  world.INK_PANES.doc = pdf;
+  views.doc = {host:pdf.host, md5:pdf.md5};
+  assert.equal(world.inkEnsureNativeSurface(pdf, views), false);
+  assert.deepEqual(requests, []);
+});
+
+test('a paired Mac map requests the write scenario once and confirms the live replacement separately', () => {
+  const { world, ui, views, requests } = nativeMapFixture();
+  views.sc.immersiveMode = true; // Read/hand without a canvas also reports true.
+  assert.equal(world.inkEnsureNativeMap(ui, views), false);
+  const remounted = { ...ui };
+  world.INK_PANES.map = remounted;
+  assert.equal(world.inkEnsureNativeMap(remounted, views), false);
+  assert.deepEqual(requests, ['write']);
+  views.map.scroll = { cls: 'MNHandwritingCanvasView', performSelector() {}, performSelectorWithObject() {} };
+  assert.equal(world.inkEnsureNativeMap(remounted, views), true);
+  assert.deepEqual(requests, ['write']);
+  const selected = button('native');
+  selected.selected = true;
+  world.INK_MN = { map: { pen: selected }, doc: { pen: selected } };
+  world.inkRequestClose = () => assert.fail('the shared handwriting scenario closed the overlay');
+  assert.equal(world.inkGuardMNPen(addon, true, views), false);
+  // A previous successful switch cannot mask a later explicit tool change.
+  world.INK_MAP_WRITE.started = 0;
+  views.map.scroll = { cls: 'UIScrollView' };
+  world.INK_MN.doc = null;
+  let handoffs = 0;
+  world.inkRequestClose = () => { handoffs++; };
+  world.inkGuardMNPen(addon, true, views);
+  assert.equal(handoffs, 1);
+});
+
+test('native map preparation preserves unrelated pages, old hosts and rejected custom scenarios', () => {
+  const { world, ui, views, requests } = nativeMapFixture();
+  assert.equal(world.inkEnsureNativeMap({ ...ui }, views), false);
+  for (const [field, value] of [['nativeStrokeCapability', false], ['macHost', false], ['surface', 'doc'], ['topicId', 'another']]) {
+    const old = ui[field];
+    ui[field] = value;
+    assert.equal(world.inkEnsureNativeMap(ui, views), false);
+    ui[field] = old;
+  }
+  views.sc.setImmersiveMode = id => { requests.push(id); return false; };
+  assert.equal(world.inkEnsureNativeMap(ui, views), false);
+  assert.equal(world.inkEnsureNativeMap(ui, views), false);
+  assert.deepEqual(requests, ['write']);
+  assert.equal(world.INK_MAP_WRITE.active, false);
+  const old = nativeMapFixture(4);
+  assert.equal(old.world.inkEnsureNativeMap(old.ui, old.views), false);
+  assert.deepEqual(old.requests, []);
+  old.views.map.scroll = { cls: 'PKCanvasView', performSelector() {}, performSelectorWithObject() {} };
+  assert.equal(old.world.inkEnsureNativeMap(old.ui, old.views), true);
+  assert.deepEqual(old.requests, []);
+});
+
+test('an explicit stock-handwriting handoff can open the built-in scenario directly', () => {
+  const { world, requests } = nativeMapFixture();
+  world.inkHud = () => assert.fail('the built-in write scenario is available');
+  world.inkUseMNPen(addon);
+  assert.deepEqual(requests, ['write']);
+});
+
+test('later pen contact can reopen a lost canvas and retry a temporarily refused write scenario', () => {
+  const { world, views, ui, requests } = nativeMapFixture();
+  let now = 1200, accept = false;
+  world.Date = { now: () => now };
+  views.sc.setImmersiveMode = mode => { requests.push(mode); return accept; };
+  world.inkEnsureNativeMap(ui, views);
+  now += 60000; // The page paired a minute before the user put the pen down.
+  accept = true;
+  assert.equal(world.inkEnsureNativeMap(ui, views, true), false);
+  assert.deepEqual(requests, ['write', 'write']);
+  world.inkEnsureNativeMap(ui, views, true);
+  assert.equal(requests.length, 2);
+  views.map.handwriting = { cls:'MNHandwritingCanvasView', performSelector() {}, performSelectorWithObject() {} };
+  assert.equal(world.inkEnsureNativeMap(ui, views, true), true);
+  delete views.map.handwriting; // The user left the handwriting view and drew again.
+  assert.equal(world.inkEnsureNativeMap(ui, views, true), false);
+  assert.deepEqual(requests, ['write', 'write', 'write']);
+});
+
+test('temporarily detached canvas content can wait only on the same visible host in the original notebook', () => {
+  const { world, views, ui } = nativeMapFixture();
+  ui.nativeOrder = ['pending'];
+  ui.nativeStrokes = {pending:{mapDrawing:{}}};
+  ui.host.window = {};
+  ui.host.frame = {width:500, height:760};
+  views.sc.notebookController = {notebookId:ui.topicId, mindmapView:ui.host};
+  world.inkStudy = () => views.sc;
+  views.map = null;
+  assert.equal(world.inkHoldNativeMapPage(ui, views), true);
+  assert.equal(world.inkHoldNativeMapPage(ui, null), true);
+  views.sc.notebookController.notebookId = 'different';
+  assert.equal(world.inkHoldNativeMapPage(ui, views), false);
+  views.sc.notebookController.notebookId = ui.topicId;
+  ui.host.hidden = true;
+  assert.equal(world.inkHoldNativeMapPage(ui, null), false);
+  ui.host.hidden = false;
+  views.sc.notebookController.mindmapView = {};
+  assert.equal(world.inkHoldNativeMapPage(ui, null), false);
 });

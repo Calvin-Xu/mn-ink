@@ -11,13 +11,13 @@
 
 <p align="center"><a href="README.md">简体中文</a> · <b>English</b></p>
 
-**macOS drawing tablets.** This fork adds pressure and rear-eraser support for XPPen styluses. Its mind-map lasso can copy strokes as editable native handwriting for stock MarginNote on iPad. See the [drawing tablet guide](native/macos/README.md#editable-handwriting-on-the-ipad).
+**Drawing tablets on macOS.** The paired bridge brings tablet pressure, tilt and supported pen erasers to MN Ink. On MN Ink’s default layer, write with a pen, pencil or marker on a PDF page or the mind-map background. MarginNote saves the strokes in its selected handwriting layer. After syncing the study, you can edit them with Apple Pencil in MarginNote on iPad. [Brushes and native ink](native/macos/README.md#brushes-and-native-ink)
 
 ---
 
 **MN Ink** is a MarginNote 4 add-on that brings Notability / GoodNotes-style handwriting to MarginNote: pressure brushes, hold-to-snap shapes, tidy square roots, a GoodNotes-style lasso, a partial eraser, grid paper and a laser pointer — **on mind maps and on PDF pages**.
 
-Ink is vector, drawn straight into MarginNote's own mind map canvas and PDF content layer, so it scrolls and zooms with them and stays sharp. **It is stored inside the notebook**, so MarginNote's backups, iCloud sync, exports and ⌘Z undo all cover it.
+MN Ink renders its own strokes as vectors that stay sharp as you scroll and zoom. These add-on strokes can be stored in a hidden notebook note. MarginNote manages native handwriting in its own handwriting layers.
 
 ## ✨ Features
 
@@ -28,7 +28,7 @@ Ink is vector, drawn straight into MarginNote's own mind map canvas and PDF cont
 | 📐 **Shapes** | hold still after a stroke → line, arrow, **arc** (ends snap, chord straightened), circle, ellipse, rectangle, triangle, polygon, polyline; **keep dragging to adjust** (length, angle, size, sweep); shape tool recognises every stroke, dashed guide lines |
 | √ **Square roots** | a written √ turns into a clean radical (tuned on real handwriting); drag to extend the bar |
 | 🧲 **Snapping** | ends and corners snap to other shapes' nodes and to the grid; 15° angle steps, near-horizontal / vertical lines straighten |
-| ⭕ **Lasso (GoodNotes style)** | **anything the lasso touches is selected**; freehand or rectangle; filter by handwriting / highlighter / shapes; move, resize, **rotate**, recolour, copy, cut, paste, duplicate, delete; drag a single shape's **nodes** |
+| ⭕ **Lasso (GoodNotes style)** | Select add-on strokes by touching them with a freehand or rectangular lasso. Filter by handwriting, highlighter or shapes. Move, resize, **rotate**, recolour, copy, cut, paste, duplicate or delete the selection, or drag a single shape’s **nodes**. |
 | 🩹 **Eraser** | whole-stroke or partial (cuts strokes); highlighter-only; auto-switch back; **scribble to erase** (as in GoodNotes: scribble over writing to erase it) |
 | 🎨 **Colours** | favourites + recent + 28-colour palette + **hex input** + system picker |
 | 🔴 **Laser pointer** | glowing trail for presenting; fades away, never saved |
@@ -37,14 +37,16 @@ Ink is vector, drawn straight into MarginNote's own mind map canvas and PDF cont
 
 ## 🔗 Deep MarginNote integration
 
-- **Takes over MarginNote's pen buttons** (mind map toolbar, PDF tool picker): they become an on/off switch for MN Ink and no longer enter MarginNote's handwriting mode (no zoom jump, no MarginNote paper background). Can be turned off. To edit handwriting made with MarginNote's own pen: Settings → 暂时用 MN 自带笔.
+- **Optional pen-button shortcut.** In supported layouts, MarginNote’s pen buttons open or close MN Ink. To use MarginNote’s native tools, choose Settings → 暂时用 MN 自带笔.
 - **Palm rejection**: a hand resting on the iPad neither pans the view nor triggers the two-finger-tap undo.
-- **Stored in the notebook**: each notebook gets one hidden "ink storage" note (hidden like MarginNote's own AI chats and sketch layers), one record per card / PDF page. Therefore
-  - MarginNote **backups, iCloud sync and .marginpkg exports include the ink**;
-  - **every stroke is one step of MarginNote's undo history**: the toolbar's undo *is* MarginNote's undo, and undoing from the menu or ⌘Z updates the ink immediately.
-- **Ink follows cards**: mind-map ink is anchored to the nearest card and moves / hides with it.
+- **Notebook storage for add-on ink.** MN Ink groups its strokes by card or PDF page in a hidden note. Once stored there, they travel with the notebook in backups, iCloud sync and `.marginpkg` exports. MarginNote’s undo history covers edits to the storage note.
+- **Card anchors.** Add-on strokes anchored to a mind-map card move or hide with that card. Native handwriting drawn on the map background stays on the background.
 
 ## 🚀 Install
+
+For a drawing tablet on Mac, install the paired add-on and **MN Ink Tablet Bridge** on the Mac. Stock MarginNote on iPad can open and edit the native handwriting. [Build and install the Mac tablet version](native/macos/README.md#build-and-install)
+
+For the standalone MN Ink add-on on either platform, follow these steps.
 
 1. MarginNote → Settings → Extension → enable **Allow uncertified extensions** (on iPad too).
 2. Download [`MNInk.mnaddon`](https://github.com/Jacky1n7/mn-ink/releases/latest/download/MNInk.mnaddon) and open it with MarginNote (double-click on Mac; AirDrop / Files on iPad), then restart when asked.
@@ -52,12 +54,12 @@ Ink is vector, drawn straight into MarginNote's own mind map canvas and PDF cont
 
 ## ⚠️ Known limits
 
-- **Apple Pencil double tap cannot switch to the eraser**: MarginNote does not expose Pencil double tap (UIPencilInteraction) to add-ons. Scribble to erase instead.
-- Handwriting made with MarginNote's own pen is PencilKit ink that add-ons cannot read; MN Ink's eraser and lasso do not touch it.
-- The storage note shows up in MarginNote's **AI chat history** as "✒️ MN Ink 手写笔迹存储（请勿删除）". If deleted, ⌘Z restores it and the add-on rebuilds it from memory.
-- A notebook with no hidden note at all (never used AI chat or handwriting) keeps ink in a local file first and moves it into the notebook later.
-- PDF inking supports the vertical scrolling layout. Pinch over the PDF to zoom it while drawing mode is open.
-- Relies on MarginNote's undocumented view hierarchy (tested on 4.4.6).
+- **Apple Pencil double tap in MN Ink.** MarginNote does not expose Pencil double tap (UIPencilInteraction) to add-ons. MN Ink supports scribble to erase.
+- On macOS 27 and later, with MN Ink’s default layer active, its toolbar eraser and a supported pen’s rear eraser can erase strokes on the selected MarginNote handwriting layer. Use MarginNote’s own lasso to select or move native strokes.
+- The add-on storage note shows up in MarginNote's **AI chat history** as "✒️ MN Ink 手写笔迹存储（请勿删除）". If deleted, ⌘Z restores it and the add-on rebuilds it from memory.
+- In a notebook with no hidden note yet, MN Ink keeps add-on strokes in a local file until it can move them into the notebook.
+- PDF inking supports vertical scrolling, horizontal paging and facing pages. Pinch over the PDF to zoom it while drawing mode is open.
+- The add-on uses MarginNote’s undocumented view hierarchy. The original add-on was tested with MarginNote 4.4.6 and the paired Mac build with 5.0.3.
 
 ## 🛠 Development
 

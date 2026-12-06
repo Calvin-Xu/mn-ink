@@ -745,3 +745,12 @@ function inkRecognizeArrow(pts) {
   var t = [v[0][0] + shaft * Math.cos(ang), v[0][1] + shaft * Math.sin(ang)];
   return { kind: 'arrow', closed: false, pts: inkArrowPoints(v[0], t, Math.max(head, 0.08 * shaft)) };
 }
+
+// Each chunk is base64 of at most 192 KiB. Total map size is independent
+// of the page URL, JavaScript string and WebSocket message limits.
+function inkValidMapChunk(text) {
+  if (typeof text !== 'string' || !text.length || text.length > 256 * 1024 ||
+      text.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(text)) return false;
+  var padding = text.indexOf('=');
+  return padding < 0 || padding === text.length - 1 || (padding === text.length - 2 && text.endsWith('=='));
+}

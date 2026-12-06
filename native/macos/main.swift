@@ -75,6 +75,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshStatus()
     }
 
+    // LaunchServices wakes the accessory app before delivering the URL. Its
+    // existing authenticated listener handles the connection in either case.
+    func application(_ application: NSApplication, open urls: [URL]) {}
+
     private func refreshPermission(wantsMonitoring: Bool) {
         guard let monitor else { return }
         inputMonitoringGranted = CGPreflightListenEventAccess()

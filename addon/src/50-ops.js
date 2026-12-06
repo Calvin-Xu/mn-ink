@@ -73,6 +73,8 @@ function inkApply(op) {
 
 function inkUndoRedo(addon, redo) {
   inkCommit();
+  var nativeResult = inkPerformNativeHistory(INK_UI, redo);
+  if (nativeResult !== null) return nativeResult;
   var um = UndoManager.sharedInstance();
   if (redo ? !um.canRedo() : !um.canUndo()) return false;
   if (redo) um.redo();
@@ -82,13 +84,60 @@ function inkUndoRedo(addon, redo) {
   return true;
 }
 
-function inkHistoryState() {
+function inkHistoryState(page) {
+  var ui = page || (INK_UI && INK_UI === INK_TOOLBAR ? INK_EDIT_PAGE || INK_UI : INK_UI);
+  var native = inkNativeHistoryState(ui);
+  if (native) {
+    native.count = INK_STORE ? INK_STORE.strokes.length : 0;
+    return native;
+  }
   var um = UndoManager.sharedInstance();
   return { canUndo: !!um.canUndo(), canRedo: !!um.canRedo(), count: INK_STORE ? INK_STORE.strokes.length : 0 };
 }
 
+// Capture page identity and the page-to-input transform before shape snapping,
+// scrolling, or page recycling can change what lies under the tip.
+function inkPDFContact(ctx, id, x, y, pinWriting) {
+  var view = inkSurfView(ctx), point = inkToCanvas(view, x, y), places = inkDocPlaces(ctx);
+  var key = inkPickPage(places, point[0], point[1]);
+  if (!key) return {id:id, error:inkPageWriteError(ctx, {pts:[x, y, 1]})};
+  var row = places[key], clip = row.clip || {x:row.x, y:row.y, width:row.w, height:row.h};
+  var writingTarget;
+  if (ctx.paged && pinWriting && inkActiveLayer() === 'default') {
+    writingTarget = inkPagedWritingTarget(ctx, row);
+    if (!writingTarget) return {id:id, error:'PDF 手写图层正在载入 · Wait for the PDF handwriting layer to finish loading.'};
+  }
+  return {id:id, dc:ctx.dc, key:key, writingTarget:writingTarget, origin:inkToScreen(view, row.x, row.y),
+    width:row.w * view.z, height:row.h * view.z,
+    clip:[clip.x * view.z - view.ox, clip.y * view.z - view.oy, clip.width * view.z, clip.height * view.z]};
+}
+
+function inkPDFGesturePage(ctx, contact, id, points, stride, radius) {
+  var moved = {error:'PDF 页面已变动，请重新落笔 · The PDF page changed. Lift the pen and try again.'};
+  if (!contact || contact.id !== id) return moved;
+  if (contact.error) return contact;
+  var places, view;
+  // A recycled UIView can detach between the two conversions. Release the
+  // transient preview and cancel the gesture in that case as on a page turn.
+  try { places = inkDocPlaces(ctx); view = inkSurfView(ctx); } catch (_) { return moved; }
+  var row = places[contact.key];
+  if (ctx.dc !== contact.dc || !row) return moved;
+  if (contact.writingTarget && inkPagedWritingTarget(ctx, row) !== contact.writingTarget)
+    return {error:'PDF 手写图层已变动，请重新落笔 · The PDF handwriting layer changed. Lift the pen and try again.'};
+  var origin = inkToScreen(view, row.x, row.y);
+  if (Math.abs(origin[0] - contact.origin[0]) > 0.05 || Math.abs(origin[1] - contact.origin[1]) > 0.05 ||
+      Math.abs(row.w * view.z - contact.width) > 0.05 || Math.abs(row.h * view.z - contact.height) > 0.05) return moved;
+  for (var i = 0; i < points.length; i += stride) {
+    var p = inkToCanvas(view, points[i], points[i + 1]);
+    if (inkPickPage(places, p[0], p[1], (radius || 0) / view.z) !== contact.key)
+      return {error:radius ? '请在同一页内擦除 · Keep the eraser circle on one PDF page.' :
+        '请在同一页内书写 · Keep the stroke on the PDF page where you started.'};
+  }
+  return {key:contact.key, places:places, writingTarget:contact.writingTarget};
+}
+
 // Absolute surface points → a stroke in the right group (card or page).
-function inkMakeStroke(base, absPts, ctx, v, forceKey) {
+function inkMakeStroke(base, absPts, ctx, v, forceKey, pdfPlaces) {
   var s = inkCopyStroke(base);
   s.id = base.id || inkNewId();
   s.pts = absPts;
@@ -99,14 +148,10 @@ function inkMakeStroke(base, absPts, ctx, v, forceKey) {
     by0 = Math.min(by0, absPts[i + 1]); by1 = Math.max(by1, absPts[i + 1]);
   }
   var surf = inkSurf(ctx.kind);
-  var place = surf ? surf.place : {};
-  var key = forceKey && place[forceKey] ? forceKey : ctx.kind === 'map'
+  var place = pdfPlaces || (surf ? surf.place : {});
+  var key = forceKey && (ctx.kind === 'doc' || place[forceKey]) ? forceKey : ctx.kind === 'map'
     ? inkPickAnchor(place, { x0: bx0, y0: by0, x1: bx1, y1: by1 })
-    : inkPickPage(place, (bx0 + bx1) / 2, (by0 + by1) / 2);
-  if (!key && ctx.kind === 'doc') {
-    // A stroke can straddle a page gap. Use a page it actually touched.
-    for (var n = 0; n + 2 < absPts.length && !key; n += 3) key = inkPickPage(place, absPts[n], absPts[n + 1]);
-  }
+    : inkPickPage(place, absPts[0], absPts[1]);
   var p = key ? place[key] : null;
   if (ctx.kind === 'doc' && !p) return null;
   if (!p) p = { x: 0, y: 0, s: 1 };
@@ -123,8 +168,9 @@ function inkMakeStroke(base, absPts, ctx, v, forceKey) {
 }
 
 // m: { tool, b, color, size, ps, sim, linearPressure, shape, closed, dash, pts: [x, y, p, …] } in screen units.
-function inkCommitStroke(views, m) {
+function inkCommitStroke(views, m, pdfPage) {
   var ctx = views.active;
+  if (ctx.kind === 'doc' && (!pdfPage || !pdfPage.key)) return null;
   var v = inkView(views);
   var pts = [];
   for (var i = 0; i + 2 < m.pts.length; i += 3) {
@@ -141,11 +187,13 @@ function inkCommitStroke(views, m) {
     ps: m.ps == null ? null : m.ps, sim: !!m.sim, linearPressure: m.linearPressure === true, shape: !!m.shape, closed: !!m.closed, dash: !!m.dash,
     tilt: hasTilt ? m.tilt : undefined, tiltStrength: hasTilt ? m.tiltStrength : undefined,
     op: m.op == null || m.op >= 1 ? null : m.op, l: inkActiveLayer()
-  }, pts, ctx, v, inkBindTarget(views));
+  }, pts, ctx, v, pdfPage ? pdfPage.key : inkBindTarget(views), pdfPage && pdfPage.places);
   if (!s) return null;
   if (s.ps == null) delete s.ps;
   if (s.op == null) delete s.op;
   if (s.l === 'default') delete s.l;
+  if (!m.shape && !m.dash && typeof inkQueueNativeStroke === 'function' &&
+      inkQueueNativeStroke(views, s, m.rawTilt, pdfPage && pdfPage.writingTarget)) return s;
   inkApply({ add: [s], remove: [] });
   inkCommit(m.shape ? '图形' : '书写');
   return s;
@@ -263,7 +311,7 @@ function inkSplitStroke(s, o, e, reach, ctx) {
 
 // m: { pts: [x, y, …] screen, r: screen radius, g: gesture id, mode: 'stroke'|'partial', markerOnly }
 // Applied at once; written to the notebook when the gesture ends (eraseEnd).
-function inkErase(views, m) {
+function inkErase(views, m, pdfPage) {
   var ctx = views.active;
   var v = inkView(views);
   var e = [];
@@ -274,7 +322,7 @@ function inkErase(views, m) {
   var eb = inkBBox(e);
   var removed = [], added = [];
   INK_STORE.strokes.forEach(function (s) {
-    if (!inkEditable(s, ctx)) return;
+    if (!inkEditable(s, ctx) || (ctx.kind === 'doc' && (!pdfPage || s.a !== pdfPage.key))) return;
     if (m.markerOnly && s.tool !== 'marker') return;
     var o = inkOrigin(s);
     if (!o) return;
@@ -295,7 +343,7 @@ function inkErase(views, m) {
 // disappear together with it. m.stroke is the scribble's stroke message
 // (screen points as x, y, pressure triples). Returns the strokes to erase;
 // none means the scribble was real writing and is kept as ink.
-function inkScribbleTargets(views, m) {
+function inkScribbleTargets(views, m, pdfPage) {
   var ctx = views.active;
   var v = inkView(views);
   var flat = m.stroke.pts || [];
@@ -310,6 +358,7 @@ function inkScribbleTargets(views, m) {
   var hits = [], ub = null;
   INK_STORE.strokes.forEach(function (s) {
     if (s.tool === 'marker' || !inkEditable(s, ctx)) return; // pen strokes only, like GoodNotes
+    if (ctx.kind === 'doc' && (!pdfPage || s.a !== pdfPage.key)) return;
     var o = inkOrigin(s);
     if (!o) return;
     var b = inkAbsBox(s, o);
@@ -876,22 +925,24 @@ function inkPick(views, m) {
 // Geometry of the selection in screen units, for the page to rasterise.
 function inkSelectionDrawing(views, mapUnits) {
   var v = mapUnits ? { z: 1, ox: 0, oy: 0 } : inkView(views);
-  return inkSelected().map(function (s) {
-    var o = inkOrigin(s);
-    if (!o && mapUnits) throw new Error('所选笔迹已不在当前脑图，请重新选择');
-    o = o || { x: 0, y: 0, s: 1 };
-    var pts = [];
-    inkTriples(s.pts).forEach(function (p) {
-      var q = inkToScreen(v, p[0] * o.s + o.x, p[1] * o.s + o.y);
-      pts.push(mapUnits ? q[0] : Math.round(q[0] * 10) / 10,
-        mapUnits ? q[1] : Math.round(q[1] * 10) / 10, p[2]);
-    });
-    return {
-      tool: s.tool, b: inkBrushOf(s.tool, s.b), color: s.color, op: s.op == null ? 1 : s.op, size: s.w * o.s * v.z,
-      ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, tilt: s.tilt, tiltStrength: s.tiltStrength,
-      shape: !!s.shape, closed: !!s.closed, dash: !!s.dash, pts: pts
-    };
+  return inkSelected().map(function (s) { return inkTransferStroke(s, v, mapUnits); });
+}
+
+function inkTransferStroke(s, v, mapUnits, origin) {
+  var o = origin || inkOrigin(s);
+  if (!o && mapUnits) throw new Error('所选笔迹已不在当前脑图，请重新选择');
+  o = o || { x: 0, y: 0, s: 1 };
+  var pts = [];
+  inkTriples(s.pts).forEach(function (p) {
+    var q = inkToScreen(v, p[0] * o.s + o.x, p[1] * o.s + o.y);
+    pts.push(mapUnits ? q[0] : Math.round(q[0] * 10) / 10,
+      mapUnits ? q[1] : Math.round(q[1] * 10) / 10, p[2]);
   });
+  return {
+    tool: s.tool, b: inkBrushOf(s.tool, s.b), color: s.color, op: s.op == null ? 1 : s.op, size: s.w * o.s * v.z,
+    ps: s.ps, sim: s.sim, linearPressure: s.linearPressure, tilt: s.tilt, tiltStrength: s.tiltStrength,
+    shape: !!s.shape, closed: !!s.closed, dash: !!s.dash, pts: pts
+  };
 }
 
 // PencilKit stores one pressure and nib size per path point. Keep all strokes
@@ -905,14 +956,18 @@ function inkNativeHandwriting(views) {
   }
   var n = selected.reduce(function (sum, s) { return sum + s.pts.length / 3 + (s.closed ? 1 : 0); }, 0);
   if (selected.length > 256 || n > 32768) throw new Error('选区过大，请分批复制笔迹');
-  var list = inkSelectionDrawing(views, true), left = Infinity, top = Infinity;
+  return inkEncodeDrawing(inkSelectionDrawing(views, true)).strokes;
+}
+
+function inkEncodeDrawing(list) {
+  var left = Infinity, top = Infinity;
   list.forEach(function (s) {
     for (var i = 0; i < s.pts.length; i += 3) {
       left = Math.min(left, s.pts[i]);
       top = Math.min(top, s.pts[i + 1]);
     }
   });
-  return list.map(function (s) {
+  var strokes = list.map(function (s) {
     var options = inkFreehandOptions(s.b, s.size, s.sim, true, s.ps, s.linearPressure);
     var out = { ink: s.b === 'marker' ? 'marker' : (s.b === 'pencil' || s.b === 'crayon' ? 'pencil' : 'pen'),
       color: s.color, opacity: inkBrushAlpha(s.b, s.op), pts: [] };
@@ -936,6 +991,7 @@ function inkNativeHandwriting(views) {
     }
     return out;
   });
+  return { x: left, y: top, strokes: strokes };
 }
 
 // Turn the selection into a card holding it as an image (one undo step).

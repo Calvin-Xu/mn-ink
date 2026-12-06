@@ -57,7 +57,7 @@ function inkToolbarHost(views) {
     var left = Math.max(r.x, b.x), right = Math.min(r.x + r.width, b.x + b.width);
     return right > left ? (left + right) / 2 : null;
   }
-  var docX = center(views.doc), mapX = center(views.map);
+  var docX = center(views.doc || present.doc), mapX = center(views.map || present.map);
   if (docX === null) return mapX === null ? fallback : present.map;
   if (mapX === null) return present.doc;
   if (Math.abs(docX - mapX) < 1) return fallback;
@@ -67,7 +67,7 @@ function inkToolbarHost(views) {
 function inkUpdateToolbarContext() {
   var bar = INK_TOOLBAR, target = INK_EDIT_PAGE;
   if (!bar || !bar.ready || !target) return;
-  var hist = inkHistoryState();
+  var hist = inkHistoryState(target);
   var context = { surface: target.surface, selected: !!(target === INK_UI ? INK_SEL : target.selection),
     canUndo: !!hist.canUndo, canRedo: !!hist.canRedo };
   var signature = JSON.stringify(context);
@@ -109,9 +109,10 @@ function inkOpenOverlay(addon, wanted) {
   if (INK_UI) inkCloseOverlay();
   var views = inkSync(addon);
   if (views && INK_MN_NATIVE) {
-    // Back from MarginNote's own pen: leave its mode, take the buttons over again.
+    // The paired Mac overlay writes into the already mounted native canvas.
+    // Other builds switch to the hand when reclaiming the pen buttons.
     INK_MN_NATIVE = null;
-    ['map', 'doc'].forEach(function (k) {
+    if (!inkPairedMacScene()) ['map', 'doc'].forEach(function (k) {
       var t = INK_MN[k];
       if (t && t.pen.window && t.pen.selected && t.hand && t.hand.window) t.hand.sendActionsForControlEvents(1 << 6);
     });
@@ -130,20 +131,35 @@ function inkOpenOverlay(addon, wanted) {
   inkGuardMNPen(addon);
   inkRefreshButton(addon);
   inkMarkMNPens();
+  inkWakeTabletBridge(first);
+}
+
+// Give an already running helper time to connect. Only the explicit opening
+// of a paired Mac toolbar schedules a launch; closing a helper mid-session
+// or leaving the study must never start it again in the background.
+function inkWakeTabletBridge(first) {
+  if (!first || !first.nativeBridgeBuild) return;
+  NSTimer.scheduledTimerWithTimeInterval(0.8, false, function () {
+    if (INK_CLOSING || INK_PANES[first.surface] !== first ||
+        Object.keys(INK_PANES).some(function (kind) { return INK_PANES[kind].bridgeConnectedThisSession; })) return;
+    try { inkApp().openURL(NSURL.URLWithString('mninktabletbridge://connect')); }
+    catch (_) { inkHud(first.addon, 'Open MN Ink Tablet Bridge to use tablet pressure and native handwriting.', 4); }
+  });
 }
 
 function inkMountPage(addon, views, surface) {
   var ctx = views[surface];
-  var web = new UIWebView(ctx.host.frame);
+  var web = new UIWebView((ctx.paged ? ctx.scroll : ctx.host).frame);
   web.scalesPageToFit = false;
   web.autoresizingMask = (1 << 1) | (1 << 4);
   inkMakeTransparent(web);
   var delegate = MNInkWebBridge.new();
   web.delegate = delegate;
-  ctx.host.superview.insertSubviewAboveSubview(web, ctx.host);
+  inkPlaceInputView(web, ctx);
   var macHost = Application.sharedInstance().osType === 2;
   var ui = { host: ctx.host, topicId: views.topicId, md5: ctx.md5, web: web, delegate: delegate, addon: addon, pageId: inkNewId(), lastSeq: 0, surface: surface, macHost: macHost,
     tabletDiagnostics: !!(INK_TOOLBAR && INK_TOOLBAR.tabletDiagnostics), macCapsule: macHost && parseInt(inkApp().appVersion, 10) >= 5 };
+  ui.nativeBridgeBuild = ui.macCapsule && typeof INK_PAIRED_TABLET_BUILD !== 'undefined' && INK_PAIRED_TABLET_BUILD;
   INK_PANES[surface] = ui;
   var html = INK_PAGE_HTML.replace('/*@@TABLET_HOST@@*/ true', String(macHost))
     .replace('/*@@INK_PAGE_ID@@*/ null', JSON.stringify(ui.pageId));
@@ -168,6 +184,7 @@ function inkMakeTransparent(view) {
 }
 
 function inkUnmountPage(ui) {
+  if (ui.nativeStrokes) inkDrainNativeStrokes(ui);
   if (INK_UI === ui) inkUsePage(null);
   if (ui.hiddenStroke) {
     var layer = inkLayerOf(ui.hiddenStroke);
@@ -211,6 +228,12 @@ function inkRequestClose(source, useMNPen, alreadyDrained) {
   }
   if (alreadyDrained) source.drained = true;
   if (Object.keys(INK_PANES).some(function (k) { return !INK_PANES[k].drained; })) return;
+  // WebKit can finish draining between native jobs that were already captured.
+  // Keep their page and bridge connected until the host queue has committed.
+  if (Object.keys(INK_PANES).some(function (k) { return !!INK_PANES[k].nativeInFlight; })) {
+    INK_CLOSING.nativePending = true;
+    return;
+  }
   var closing = INK_CLOSING;
   INK_CLOSING = null;
   if (closing.nativePen) {
@@ -228,7 +251,10 @@ function inkRefreshButton(addon) {
 function inkLayoutOverlay(addon) {
   if (!INK_TOOLBAR || INK_TOOLBAR.addon !== addon) return;
   var views = inkFindViews(addon);
-  if (!views || views.topicId !== INK_TOOLBAR.topicId) { inkCloseOverlay(); return; }
+  if (!views || views.topicId !== INK_TOOLBAR.topicId) {
+    if (!inkHoldNativeMapPage(INK_PANES.map, views) && !inkHoldNativeMapPage(INK_PANES.doc, views)) inkCloseOverlay();
+    return;
+  }
   inkReconcilePages(addon, views);
 }
 
@@ -236,6 +262,7 @@ function inkReconcilePages(addon, views) {
   var oldTarget = INK_EDIT_PAGE, oldBar = INK_TOOLBAR;
   ['doc', 'map'].forEach(function (kind) {
     var ctx = views[kind], ui = INK_PANES[kind];
+    if (!ctx && inkHoldNativeMapPage(ui, views)) return;
     if (ui && (!ctx || ctx.host !== ui.host || ctx.md5 !== ui.md5)) {
       inkUnmountPage(ui);
       ui = null;
@@ -261,8 +288,21 @@ function inkReconcilePages(addon, views) {
       ui.paired = paired;
       if (ui.ready) inkCall('pairedPanes', paired);
     }
-    inkLayoutPage(views[ui.surface]);
+    if (views[ui.surface]) inkLayoutPage(views[ui.surface]);
   });
+}
+
+function inkPlaceInputView(web, ctx) {
+  if (ctx.paged) {
+    var surf = inkSurf('doc');
+    var root = surf && surf.md5 === ctx.md5 && surf.root.superview === ctx.host ? surf.root : null;
+    inkStackPagedViews(ctx, root, web);
+  } else if (ctx.host.superview && web.superview !== ctx.host.superview) {
+    ctx.host.superview.insertSubviewAboveSubview(web, ctx.host);
+  }
+  var frame = (ctx.paged ? ctx.scroll : ctx.host).frame, current = web.frame;
+  if (!current || current.x !== frame.x || current.y !== frame.y ||
+      current.width !== frame.width || current.height !== frame.height) web.frame = frame;
 }
 
 function inkLayoutPage(ctx) {
@@ -270,9 +310,7 @@ function inkLayoutPage(ctx) {
     INK_UI.canTakeover = inkCanTakeOverMNPen();
     inkCall('penTakeoverAvailable', INK_UI.canTakeover);
   }
-  var frame = ctx.host.frame, current = INK_UI.web.frame;
-  if (!current || current.x !== frame.x || current.y !== frame.y ||
-      current.width !== frame.width || current.height !== frame.height) INK_UI.web.frame = frame;
+  inkPlaceInputView(INK_UI.web, ctx);
   // Native navigation and delayed PDF layout can also change the canvas
   // transform after the immediate gesture response. Keep the page in sync.
   if (INK_UI.viewSignature) inkSendView({ active: ctx }, false);
@@ -436,11 +474,12 @@ function inkOnPageUrl(url) {
 function inkDispatchBatch(ui, data) {
   if (data.seq > ui.lastSeq) {
     var onlyView = data.msgs.every(function (m) {
-      return ['view', 'move', 'xform', 'paneContact', 'paneUsed', 'nativeHit', 'prefs', 'tabletDiagnostics'].indexOf(m.t) >= 0;
+      return ['view', 'move', 'xform', 'paneContact', 'paneUsed', 'pdfStrokeContact', 'nativeHit', 'prefs', 'tabletDiagnostics', 'mapTransfer'].indexOf(m.t) >= 0;
     });
     var views = onlyView ? inkFindViews(INK_UI.addon) : inkSync(INK_UI.addon);
     if (!views || views.topicId !== ui.topicId || !views.active ||
         views.active.host !== ui.host || views.active.md5 !== ui.md5) {
+      ui.nativeEraserGesture = null;
       inkLayoutOverlay(ui.addon);
       return;
     }
@@ -489,6 +528,9 @@ function inkPushCards(views, force) {
 
 function inkViewInfo(views) {
   var ctx = views.active, v = inkSurfView(ctx), sv = ctx.scroll;
+  // In a spread the outer view's coordinates are stable. Each page has its
+  // own zoom range, determined once a gesture supplies its location.
+  if (ctx.paged) { v.paged = true; return v; }
   // The canvas-to-WebKit transform can include a scale imposed by the
   // containing view. UIScrollView's zoom limits use its own coordinate space.
   var factor = v.z / sv.zoomScale;
@@ -507,6 +549,17 @@ function inkSendView(views, force) {
 }
 
 function inkHandleMsg(views, m) {
+  var pdfPage;
+  if (views.active.kind === 'doc' && (m.t === 'stroke' || m.t === 'scribble')) {
+    var packet = m.t === 'stroke' ? m : m.stroke;
+    pdfPage = inkPDFGesturePage(views.active, INK_UI.pdfStrokeContact, packet.lid, packet.pts, 3);
+    INK_UI.pdfStrokeContact = null;
+    if (pdfPage.error) {
+      inkCall('committed', {lid:packet.lid, ok:false, state:inkHistoryState()});
+      inkCall('error', pdfPage.error);
+      return;
+    }
+  }
   switch (m.t) {
     case 'ready': {
       var cards = inkCardRects(views);
@@ -551,6 +604,39 @@ function inkHandleMsg(views, m) {
     }
     case 'cardDrawing':
       inkCall('cardDrawing', inkSelectionDrawing(views));
+      break;
+    case 'tabletListening': {
+      var bar = INK_TOOLBAR;
+      if (!INK_UI.nativeBridgeBuild || !bar) break;
+      if (m.listening === true) { bar.tabletInputWarning = null; break; }
+      var warning = m.permission === false
+        ? 'Enable Input Monitoring for MN Ink Tablet Bridge in System Settings to receive XPPen pressure and tilt.'
+        : 'Tablet input is unavailable. Reopen MN Ink Tablet Bridge to restore XPPen pressure and tilt.';
+      if (bar.tabletInputWarning !== warning) inkHud(bar.addon, warning, 6);
+      bar.tabletInputWarning = warning;
+      break;
+    }
+    case 'nativeStrokeCapability':
+      INK_UI.nativeStrokeCapability = m.enabled === true && INK_UI.macHost;
+      INK_UI.nativeEraseCapability = INK_UI.nativeStrokeCapability && m.nativeErase === true;
+      if (!INK_UI.nativeEraseCapability) INK_UI.nativeEraserGesture = null;
+      if (INK_UI.nativeStrokeCapability) {
+        INK_UI.bridgeConnectedThisSession = true;
+        if (INK_UI.nativeBridgeBuild) inkRememberNativeBridge();
+        INK_UI.nativeBridgeDeadline = 0;
+        INK_UI.nativeOfflineNotice = false;
+        inkEnsureNativeSurface(INK_UI, views);
+        inkReportNativeRecovery(INK_UI);
+        if (INK_UI.nativeOrder && INK_UI.nativeOrder.length)
+          inkResumeNativeMerge(INK_UI, INK_UI.nativeStrokes[INK_UI.nativeOrder[0]]);
+      }
+      else {
+        INK_UI.nativeRevision = null;
+        if (INK_UI.nativeInFlight) inkFailMapStream(INK_UI, INK_UI.nativeInFlight, 'The tablet bridge disconnected.');
+      }
+      break;
+    case 'mapTransfer':
+      inkReceiveMapTransfer(INK_UI, m);
       break;
     case 'copyNativeHandwriting': {
       if (!INK_UI.macHost || INK_UI.surface !== 'map' || typeof m.id !== 'string') break;
@@ -618,16 +704,23 @@ function inkHandleMsg(views, m) {
       INK_EDIT_PAGE = INK_UI;
       inkUpdateToolbarContext();
       break;
+    case 'pdfStrokeContact':
+      if (views.active.kind === 'doc') {
+        INK_UI.pdfStrokeContact = inkPDFContact(views.active, m.lid, m.x, m.y,
+          INK_UI.nativeBridgeBuild || INK_UI.nativeStrokeCapability);
+        inkCall('pdfStrokeClip', {lid:m.lid, rect:INK_UI.pdfStrokeContact.clip || [0,0,0,0]});
+      }
+      break;
     case 'holdDot':
       INK_UI.heldDot = m.stroke;
       break;
     case 'stroke': {
       if (INK_UI.flushedDot === m.lid) break;
       if (INK_UI.heldDot && INK_UI.heldDot.lid === m.lid) INK_UI.heldDot = null;
-      var s = inkCommitStroke(views, m);
+      var s = inkCommitStroke(views, m, pdfPage);
       inkCall('committed', { lid: m.lid, ok: !!s, state: inkHistoryState() });
       if (s && s.shape) inkCall('nodes', inkSnapNodes(views));
-      if (!s) inkCall('error', '这里不在任何页面上');
+      if (!s) inkCall('error', inkPageWriteError(views.active, m));
       if (INK_TOOLBAR !== INK_UI) inkUpdateToolbarContext();
       break;
     }
@@ -636,7 +729,7 @@ function inkHandleMsg(views, m) {
       return;
     case 'scribble': {
       // A scribble over pen strokes erases them; otherwise it is plain ink.
-      var gone = inkScribbleTargets(views, m);
+      var gone = inkScribbleTargets(views, m, pdfPage);
       if (gone.length) {
         inkApply({ add: [], remove: gone });
         inkCommit('涂抹擦除');
@@ -644,16 +737,33 @@ function inkHandleMsg(views, m) {
         inkPushState(views, { nodes: true });
         break;
       }
-      var s3 = inkCommitStroke(views, m.stroke);
+      var s3 = inkCommitStroke(views, m.stroke, pdfPage);
       inkCall('committed', { lid: m.stroke.lid, ok: !!s3, state: inkHistoryState() });
-      if (!s3) inkCall('error', '这里不在任何页面上');
+      if (!s3) inkCall('error', inkPageWriteError(views.active, m.stroke));
       break;
     }
     case 'erase':
-      inkErase(views, m);
+      if (views.active.kind === 'doc') {
+        if (m.first) {
+          INK_UI.pdfEraserContact = INK_UI.nativeEraserGesture = null;
+          INK_UI.pdfEraserContact = inkPDFContact(views.active, m.g, m.pts[0], m.pts[1], INK_UI.nativeEraseCapability);
+        }
+        var contact = INK_UI.pdfEraserContact;
+        if (!contact) break;
+        pdfPage = inkPDFGesturePage(views.active, contact, m.g, m.pts, 2, m.r);
+        if (pdfPage.error) {
+          INK_UI.pdfEraserContact = INK_UI.nativeEraserGesture = null;
+          inkCall('error', pdfPage.error);
+          break;
+        }
+      }
+      inkCollectNativeEraser(INK_UI, views, m, pdfPage);
+      inkErase(views, m, pdfPage);
       break;
     case 'eraseEnd':
+      INK_UI.pdfEraserContact = null;
       inkCommit('擦除');
+      inkEndNativeEraser(INK_UI, views, m);
       inkPushState(views, { nodes: true });
       break;
     case 'lasso':
@@ -719,12 +829,16 @@ function inkHandleMsg(views, m) {
       inkPushState(views, { nodes: true, sel: true });
       break;
     case 'undo':
-    case 'redo':
-      inkUndoRedo(INK_UI.addon, m.t === 'redo');
+    case 'redo': {
+      var historyPage = m.surface ? INK_EDIT_PAGE : INK_UI;
+      if (!historyPage || (m.surface && (INK_UI !== INK_TOOLBAR || historyPage.surface !== m.surface))) break;
+      var changed = inkWithPage(historyPage, function () { return inkUndoRedo(historyPage.addon, m.t === 'redo'); });
+      if (changed === false) { inkUpdateToolbarContext(); break; }
       if (!INK_UI) break;
       views = inkFindViews(INK_UI.addon) || views;
       inkRefreshPages(views);
       break;
+    }
     case 'tabletDiagnostics':
       var source = INK_UI;
       inkEachPage(function (p) {
@@ -760,8 +874,23 @@ function inkHandleMsg(views, m) {
 
 // Pan / pinch forwarded from the page. m: { dx, dy, s, cx, cy } in screen units.
 function inkApplyView(views, m) {
-  var ctx = views.active, sv = ctx.scroll, off = sv.contentOffset;
+  var ctx = views.active;
   var dx = Number.isFinite(m.dx) ? m.dx : 0, dy = Number.isFinite(m.dy) ? m.dy : 0;
+  if (ctx.paged) {
+    var owner = inkToCanvas(inkSurfView(ctx), Number.isFinite(m.hx) ? m.hx : m.cx, Number.isFinite(m.hy) ? m.hy : m.cy);
+    var places = inkDocPlaces(ctx), key = inkPickPage(places, owner[0], owner[1]);
+    var entry = key && places[key].entry, inner = entry && entry.scroll;
+    if (m.s !== 1 && !inner) return; // A gutter belongs to neither page.
+    // A fitted page leaves horizontal swipes to the outer pager. A zoomed
+    // page consumes pan while its content can move along the gesture axis.
+    var horizontal = Math.abs(dx) >= Math.abs(dy);
+    var content = inner && inner.contentSize, bounds = inner && inner.bounds;
+    if (inner && (m.s !== 1 || content && bounds && (horizontal ?
+        content.width > bounds.width + 1 : content.height > bounds.height + 1))) {
+      ctx = {kind: 'doc', host: ctx.host, scroll: inner, canvas: entry.image};
+    }
+  }
+  var sv = ctx.scroll, off = sv.contentOffset;
   if (Number.isFinite(m.s) && m.s > 0 && m.s !== 1 && Number.isFinite(m.cx) && Number.isFinite(m.cy) &&
       sv.zoomScale > 0 && sv.minimumZoomScale > 0 && sv.maximumZoomScale > sv.minimumZoomScale) {
     var nz = Math.max(sv.minimumZoomScale, Math.min(sv.maximumZoomScale, sv.zoomScale * m.s));

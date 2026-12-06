@@ -3,6 +3,7 @@ import Network
 
 final class BridgeServer {
     private final class Peer {
+        let id = UUID()
         let connection: NWConnection
         var authenticated = false
         var pendingWrites = 0
@@ -13,6 +14,8 @@ final class BridgeServer {
     private var peers: [ObjectIdentifier: Peer] = [:]
     private let encoder = JSONEncoder()
     private let drawingQueue = DispatchQueue(label: "io.github.calvin-xu.mnink.native-drawing", qos: .userInitiated)
+    private let transfers = NativeMapTransfer()
+    private var expiryTimer: DispatchSourceTimer?
     private var copyingDrawing = false
     var mayCopyNativeDrawing: () -> Bool = { false }
     var writeNativeDrawing: ((Data) throws -> Void)?
@@ -30,7 +33,7 @@ final class BridgeServer {
         }
         let ws = NWProtocolWebSocket.Options()
         ws.autoReplyPing = true
-        ws.maximumMessageSize = NativeHandwriting.messageLimit
+        ws.maximumMessageSize = NativeHandwriting.wireLimit
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
@@ -41,6 +44,11 @@ final class BridgeServer {
     }
 
     func start() {
+        let timer = DispatchSource.makeTimerSource(queue: drawingQueue)
+        timer.schedule(deadline: .now() + 30, repeating: 30)
+        timer.setEventHandler { [weak self] in self?.transfers.expire() }
+        timer.resume()
+        expiryTimer = timer
         listener.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready: self?.onReady?()
@@ -73,6 +81,7 @@ final class BridgeServer {
     private func remove(_ peer: Peer) {
         guard peers.removeValue(forKey: ObjectIdentifier(peer)) != nil else { return }
         peer.connection.cancel()
+        drawingQueue.async { self.transfers.disconnect(peer.id) }
         if peer.authenticated { notifyClientCount() }
     }
 
@@ -97,8 +106,7 @@ final class BridgeServer {
                 return
             }
             if peer.authenticated {
-                self.copyNativeDrawing(data, for: peer)
-                self.read(from: peer)
+                self.handleDrawingRequest(data, from: peer)
                 return
             }
             guard data.count <= 1024,
@@ -112,6 +120,8 @@ final class BridgeServer {
             var ready = self.monitoringStatus
             ready["ready"] = true
             ready["nativeHandwriting"] = self.writeNativeDrawing != nil
+            ready["mapTransfer"] = true
+            if #available(macOS 27.0, *) { ready["nativeErase"] = true }
             let readyData = try! self.encoder.encode(ready) // A dictionary of Booleans always encodes.
             self.send(readyData, to: peer)
             self.notifyClientCount()
@@ -119,15 +129,46 @@ final class BridgeServer {
         }
     }
 
-    private func copyNativeDrawing(_ data: Data, for peer: Peer) {
+    private func handleDrawingRequest(_ data: Data, from peer: Peer) {
+        guard data.count <= NativeHandwriting.wireLimit else { remove(peer); return }
+        // Input decoding, file IO and PencilKit serialization run off the event-tap queue.
+        drawingQueue.async {
+            let envelope = try? JSONDecoder().decode(NativeHandwriting.Envelope.self, from: data)
+            DispatchQueue.main.async {
+                guard self.peers[ObjectIdentifier(peer)] === peer, peer.authenticated else { return }
+                switch (envelope?.copyNativeHandwriting, envelope?.mapTransfer) {
+                case (let request?, nil) where data.count <= NativeHandwriting.messageLimit && NativeHandwriting.validID(request.id):
+                    self.copyNativeDrawing(request, for: peer)
+                    self.read(from: peer)
+                case (nil, let request?) where NativeHandwriting.validID(request.id):
+                    self.mapTransfer(request, for: peer)
+                default:
+                    self.remove(peer)
+                }
+            }
+        }
+    }
+
+    private func mapTransfer(_ command: NativeMapTransfer.Command, for peer: Peer) {
+        drawingQueue.async {
+            let reply = self.transfers.handle(command, from: peer.id)
+            let data = reply.flatMap { value -> Data? in
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .withoutEscapingSlashes
+                return try? encoder.encode(["mapTransfer": value])
+            }
+            DispatchQueue.main.async {
+                guard self.peers[ObjectIdentifier(peer)] === peer, peer.authenticated else { return }
+                if let data { self.send(data, to: peer) { self.read(from: peer) } }
+                else if reply == nil { self.read(from: peer) }
+                else { self.remove(peer) }
+            }
+        }
+    }
+
+    private func copyNativeDrawing(_ request: NativeHandwriting.Request, for peer: Peer) {
         // Only the paired page can send commands. Do not expose a pasteboard
         // reader or write any clipboard type chosen by the client.
-        guard data.count <= NativeHandwriting.messageLimit,
-              let request = try? JSONDecoder().decode(NativeHandwriting.Envelope.self, from: data).copyNativeHandwriting,
-              NativeHandwriting.validID(request.id) else {
-            remove(peer)
-            return
-        }
         func reply(_ count: Int? = nil, _ failure: Error? = nil) {
             let result = NativeHandwriting.ResultMessage.Result(id: request.id, ok: failure == nil,
                                                                  strokes: count, error: failure?.localizedDescription)
@@ -188,7 +229,7 @@ final class BridgeServer {
         }
     }
 
-    private func send(_ data: Data, to peer: Peer) {
+    private func send(_ data: Data, to peer: Peer, completion: (() -> Void)? = nil) {
         // A stalled web view should reconnect instead of receiving a backlog of stale pressure.
         guard peer.pendingWrites < 64 else { remove(peer); return }
         peer.pendingWrites += 1
@@ -199,6 +240,7 @@ final class BridgeServer {
             guard let peer else { return }
             peer.pendingWrites -= 1
             if error != nil { self?.remove(peer) }
+            else { completion?() }
         })
     }
 }

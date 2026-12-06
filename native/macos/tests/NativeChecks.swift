@@ -157,7 +157,128 @@ import PencilKit
               "Lost opacity or synthesized non-upright tilt")
     }
 
-    @MainActor static func testNetwork(port: UInt16, token: String, server: BridgeServer) async throws {
+    static func archiveForBody(_ body: Data) throws -> Data {
+        let template = try NSKeyedArchiver.archivedData(withRootObject: PKDrawing() as PKDrawingReference, requiringSecureCoding: true)
+        var plist = try PropertyListSerialization.propertyList(from: template, format: nil) as! [String: Any]
+        var list = plist["$objects"] as! [Any], root = list[1] as! [String: Any]
+        root["$0"] = body
+        list[1] = root
+        plist["$objects"] = list
+        return try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+    }
+
+    static func drawingFromBody(_ body: Data) throws -> PKDrawing {
+        try NSKeyedUnarchiver.unarchivedObject(ofClass: PKDrawingReference.self, from: archiveForBody(body))! as PKDrawing
+    }
+
+    @available(macOS 14.0, *)
+    static func checkMixedNativeEdits() throws {
+        // Create native fountain-pen ink independently of the tablet encoder.
+        // Two islands of a single mask represent the remaining parts of a stroke.
+        let points = (0..<8).map { i in
+            PKStrokePoint(location: CGPoint(x: i * 8, y: 5), timeOffset: Double(i) / 90,
+                          size: CGSize(width: 3 + i, height: 2), opacity: 0.8,
+                          force: 0.1 + CGFloat(i) / 10, azimuth: 1.2, altitude: 0.8,
+                          secondaryScale: 0.7)
+        }
+        let mask = NSBezierPath(rect: CGRect(x: -2, y: -4, width: 22, height: 20))
+        mask.appendRect(CGRect(x: 36, y: -4, width: 24, height: 20))
+        let transform = CGAffineTransform(translationX: 625120, y: 626000).rotated(by: 0.3)
+        let ink = PKInk(.fountainPen, color: NSColor(srgbRed: 0.2, green: 0.7, blue: 0.4, alpha: 1))
+        let authored = PKStroke(ink: ink, path: PKStrokePath(controlPoints: points, creationDate: Date()),
+                                transform: transform, mask: mask, randomSeed: 323)
+        let tablet = NativeHandwriting.Stroke(ink: "pencil", color: "#ca2636", opacity: 1,
+                                              pts: [0, 0, 0.2, 2, 1, 10, 8, 0.9, 8, 3], tilt: [0, 0, 0, -45])
+        func desktopAppend(to drawing: PKDrawing) throws -> PKDrawing {
+            let archive = try NSKeyedArchiver.archivedData(withRootObject: drawing as PKDrawingReference, requiringSecureCoding: true)
+            let addition = try NativeHandwriting.positionedStroke([tablet], at: .init(x: 625130, y: 626040))
+            let (_, body) = try NativeHandwriting.append(addition, to: NativeHandwriting.loadMap(archive))
+            return try drawingFromBody(body)
+        }
+        func checkAuthoredInk(_ stroke: PKStroke) {
+            if #available(macOS 27.0, *) { check(stroke.id == authored.id, "Changed existing native stroke identity") }
+            check(stroke.ink.inkType == .fountainPen && stroke.randomSeed == 323, "Lost native ink type or texture seed")
+            let color = stroke.ink.color.usingColorSpace(.sRGB)!
+            check(abs(color.redComponent - 0.2) < 0.01 && abs(color.greenComponent - 0.7) < 0.01 &&
+                  abs(color.blueComponent - 0.4) < 0.01, "Changed existing native ink color")
+            check(stroke.mask?.contains(CGPoint(x: 8, y: 5)) == true && stroke.mask?.contains(CGPoint(x: 28, y: 5)) == false &&
+                  stroke.mask?.contains(CGPoint(x: 48, y: 5)) == true, "Lost a partially erased native stroke")
+            check(stroke.path.count == points.count, "Lost native control points")
+            for (source, stored) in zip(points, stroke.path) {
+                let a = source.location.applying(transform), b = stored.location.applying(stroke.transform)
+                check(hypot(a.x - b.x, a.y - b.y) < 0.125, "Moved transformed native ink")
+                check(abs(stored.force - source.force) < 0.01 && abs(stored.altitude - source.altitude) < 0.025 &&
+                      abs(stored.azimuth - source.azimuth) < 0.025 && abs(stored.secondaryScale - source.secondaryScale) < 0.02,
+                      "Changed native stylus samples")
+            }
+        }
+        let first = try desktopAppend(to: PKDrawing(strokes: [authored]))
+        check(first.strokes.count == 2, "Mixed drawing did not reopen with two editable strokes")
+        check(first.requiredContentVersion == authored.requiredContentVersion, "Changed the native ink content version")
+        checkAuthoredInk(first.strokes[0])
+        if #available(macOS 27.0, *) {
+            func erase(_ drawing: PKDrawing, x: CGFloat, y: CGFloat = 5,
+                       mode: String = "whole", markerOnly: Bool = false) throws -> PKDrawing? {
+                let p = CGPoint(x: x, y: y).applying(transform)
+                let eraser = NativeHandwriting.Eraser(pts: [p.x, p.y], radius: 2, mode: mode, markerOnly: markerOnly)
+                let result = try NativeHandwriting.erase(NativeHandwriting.eraserPath(eraser), from: drawing)
+                return try result.map { try drawingFromBody($0.1) }
+            }
+            let gap = try erase(first, x: 28)
+            check(gap == nil, "Erasing a previously removed gap deleted visible ink")
+            // One gesture touches the underlying brush in its gap and crosses
+            // the oversized clipping mask elsewhere, without touching any ink.
+            let aroundGap = [CGPoint(x: 28, y: 5), CGPoint(x: 28, y: 14), CGPoint(x: 10, y: 14)]
+                .map { $0.applying(transform) }.flatMap { [Double($0.x), Double($0.y)] }
+            let throughWhitespace = try NativeHandwriting.eraserPath(.init(pts: aroundGap, radius: 1))
+            let missed = try NativeHandwriting.erase(throughWhitespace, from: first)
+            check(missed == nil, "Crossing whitespace and a masked gap removed native ink")
+            let filtered = try erase(first, x: 12, markerOnly: true)
+            check(filtered == nil, "Marker-only eraser removed ordinary handwriting")
+            guard let removed = try erase(first, x: 12) else { fatalError("Missed a transformed native stroke") }
+            check(removed.strokes.map(\.id) == [first.strokes[1].id], "Whole erasure lost an unrelated stroke")
+            guard let trimmed = try erase(first, x: 12, mode: "partial") else { fatalError("Failed partial erase") }
+            check(trimmed.strokes.contains { $0.id == first.strokes[1].id }, "Partial erasure removed untouched native ink")
+            let repeated = try erase(trimmed, x: 12, mode: "partial")
+            check(repeated == nil, "A second pass over erased ink changed the drawing")
+            guard let remaining = try erase(trimmed, x: 48) else { fatalError("Lost another visible island after partial erase") }
+            check(remaining.strokes.count < trimmed.strokes.count && remaining.strokes.contains { $0.id == first.strokes[1].id },
+                  "Failed whole removal after partial erase")
+            check(remaining.strokes.allSatisfy { survivor in trimmed.strokes.contains { $0.id == survivor.id } },
+                  "Renamed an untouched native island")
+            let tabletHit = CGPoint(x: 625135, y: 626044).applying(transform.inverted())
+            guard let onlyAuthored = try erase(first, x: tabletHit.x, y: tabletHit.y) else {
+                fatalError("Missed tablet ink beside a native stroke")
+            }
+            check(onlyAuthored.strokes.count == 1, "Erasing tablet ink also removed an unrelated native brush")
+            checkAuthoredInk(onlyAuthored.strokes[0])
+            print("PASS: whole/partial rear-eraser edits respect transformed PencilKit masks, holes and untouched IDs")
+        }
+
+        // A recognized versioned header alone must never open as a blank map.
+        let incomplete = try archiveForBody(Data([0x77, 0x72, 0x64, 0xf0]))
+        do {
+            _ = try NativeHandwriting.loadMap(incomplete)
+            fatalError("Accepted truncated native drawing")
+        } catch NativeHandwriting.Failure.invalidDrawing {}
+
+        // Simulate a native lasso move of the XPPen stroke, followed by a fresh
+        // snapshot on the Mac. Future desktop writes must preserve that edit.
+        var moved = first.strokes[1]
+        moved.transform = moved.transform.concatenating(CGAffineTransform(translationX: 12, y: -45))
+        let second = try desktopAppend(to: PKDrawing(strokes: [first.strokes[0], moved]))
+        check(second.strokes.count == 3, "Lost an edit after alternating native and desktop input")
+        checkAuthoredInk(second.strokes[0])
+        let retained = second.strokes[1]
+        if #available(macOS 27.0, *) { check(moved.id == retained.id, "Replaced a natively edited XPPen stroke") }
+        let p = retained.path[0].location.applying(retained.transform)
+        check(p == CGPoint(x: 625142, y: 625995), "Reverted a native lasso move")
+        check(abs(retained.path[1].force - 0.9) < 0.01 && abs(retained.path[1].altitude - .pi / 4) < 0.025 &&
+              abs(sin(retained.path[1].azimuth) + 1) < 0.001, "Lost XPPen pressure or tilt after native editing")
+        print("PASS: mixed native and tablet edits preserve partial erasure, transformed geometry, ink, pressure and tilt")
+    }
+
+    @MainActor static func testNetwork(port: UInt16, token: String, server: BridgeServer, largeMap: Data) async throws {
         let endpoint = URL(string: "ws://127.0.0.1:\(port)")!
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
@@ -184,6 +305,8 @@ import PencilKit
         check(ready["ready"] as? Bool == true && ready["monitoring"] as? Bool == false
               && ready["inputMonitoringGranted"] as? Bool == false, "Failed pairing or permission status")
         check(ready["nativeHandwriting"] as? Bool == true, "Missing explicit copy capability")
+        check(ready["mapTransfer"] as? Bool == true, "Missing native stroke encoder capability")
+        if #available(macOS 27.0, *) { check(ready["nativeErase"] as? Bool == true, "Missing rear eraser capability") }
         let strokes = ##"[{"ink":"pen","color":"#FF8822","opacity":1,"pts":[0,0,0.2,2,1,16,2,0.88,7,3],"tilt":[0,0,0,-45]},{"ink":"marker","color":"#119977","opacity":0.7,"pts":[44,9,0.5,3,3]}]"##
         func copy(_ strokeList: String) async throws -> [String: Any] {
             let message = #"{"copyNativeHandwriting":{"id":"fixture-1","strokes":"# + strokeList + "}}"
@@ -212,6 +335,187 @@ import PencilKit
         let sibling = client()
         try await sibling.send(.string("{\"token\":\"\(token)\"}"))
         _ = try await json(sibling)
+        let single = ##"[{"ink":"pen","color":"#FF8822","opacity":1,"pts":[0.125,0.5,0.2,2,1,16.75,2,0.88,7,3],"tilt":[0,0,0,-45]}]"##
+        func send(_ command: [String: Any], to client: URLSessionWebSocketTask) async throws {
+            let data = try JSONSerialization.data(withJSONObject: ["mapTransfer": command], options: [.withoutEscapingSlashes])
+            try await client.send(.string(String(decoding: data, as: UTF8.self)))
+        }
+        func reply(_ client: URLSessionWebSocketTask, _ id: String) async throws -> [String: Any] {
+            guard let result = try await json(client)["mapTransfer"] as? [String: Any], result["id"] as? String == id
+            else { fatalError("Missing correlated map transfer reply") }
+            return result
+        }
+        func start(_ id: String, _ strokeJSON: String = single, _ revision: String? = nil) throws -> [String: Any] {
+            var command: [String: Any] = ["id": id, "op": "start", "size": 0,
+                                          "origin": ["x": 625120.25, "y": 626000.125],
+                                          "strokes": try JSONSerialization.jsonObject(with: Data(strokeJSON.utf8))]
+            if let revision { command["baseRevision"] = revision }
+            return command
+        }
+        func transfer(_ id: String, _ archive: Data?, revision: String? = nil,
+                      command: [String: Any]? = nil, client: URLSessionWebSocketTask? = nil,
+                      raw: Bool = false) async throws -> (PKDrawing, String) {
+            let peer = client ?? paired
+            try await send(command ?? start(id, single, revision), to: peer)
+            var current = try await reply(peer, id)
+            if let archive {
+                for (index, offset) in stride(from: 0, to: archive.count, by: NativeMapTransfer.chunkSize).enumerated() {
+                    check(current["op"] as? String == "needBase" && current["index"] as? Int == index, "Missed base request")
+                    let end = min(offset + NativeMapTransfer.chunkSize, archive.count)
+                    var slice: [String: Any] = ["op": "base", "id": id, "size": archive.count, "index": index,
+                                                "data": archive[offset..<end].base64EncodedString()]
+                    if raw {
+                        if index == 0 { check(current["rawDrawingLimit"] as? Int == NativeHandwriting.archiveLimit,
+                                              "Raw upload offered without a matching byte budget") }
+                        slice["encoding"] = "pencilKit"
+                    }
+                    try await send(slice, to: peer)
+                    current = try await reply(peer, id)
+                }
+            }
+            guard current["op"] as? String == "result", let count = current["size"] as? Int,
+                  let newRevision = current["revision"] as? String, current["data"] == nil else {
+                fatalError("Expected native map metadata: " + String(describing: current["error"] ?? current["op"]))
+            }
+            var output = Data()
+            for (index, offset) in stride(from: 0, to: count, by: NativeMapTransfer.chunkSize).enumerated() {
+                try await send(["op":"read", "id":id, "index":index], to: peer)
+                let chunk = try await reply(peer, id)
+                guard chunk["op"] as? String == "chunk", chunk["index"] as? Int == index,
+                      let text = chunk["data"] as? String, let bytes = Data(base64Encoded: text),
+                      bytes.count == min(count - offset, NativeMapTransfer.chunkSize) else {
+                    fatalError("Truncated native map chunk")
+                }
+                output.append(bytes)
+            }
+            let map = try drawingFromBody(output)
+            try await send(["op":"finish", "id":id], to: peer)
+            return (map, newRevision)
+        }
+        let manualWriter = server.writeNativeDrawing
+        server.writeNativeDrawing = nil
+        server.mayCopyNativeDrawing = { fatalError("Pure map streaming must not require foreground clipboard access") }
+        let empty = try NSKeyedArchiver.archivedData(withRootObject: PKDrawing() as PKDrawingReference, requiringSecureCoding: true)
+        // MarginNote's keyed archiver can round this original 91.1-point nib
+        // down to 91.0 before the helper even sees it. Exercise a cache miss.
+        let pressurePen = NativeHandwriting.Stroke(ink: "pen", color: "#077f8e", opacity: 1,
+            pts: [0,0,0.15,8,4, 10,10,0.95,91.1,41.0860993, 20,12,0.5,9,5], tilt: [0,4,36,40,23,11])
+        let authored = try NativeHandwriting.positionedStroke([pressurePen], at: .init(x: 625000, y: 626000))
+        let canonical = authored.dataRepresentation(), originalNib = try PKDrawing(data: canonical).strokes[0].path[1]
+        let (preserved, _) = try await transfer("uncached-full-precision", canonical, raw: true)
+        let mergedNib = preserved.strokes[0].path[1]
+        check(abs(originalNib.size.width - 91.1) < 0.001 && mergedNib.size == originalNib.size &&
+              mergedNib.force == originalNib.force && mergedNib.altitude == originalNib.altitude &&
+              mergedNib.azimuth == originalNib.azimuth, "Uncached transfer rounded an existing native nib")
+        print("PASS: uncached raw native upload preserves a 91.1-point nib, pressure and tilt exactly")
+        func invalidBase(_ id: String, _ bytes: Data, _ encoding: String?) async throws {
+            try await send(start(id), to: paired)
+            _ = try await reply(paired, id)
+            var cmd: [String: Any] = ["op":"base","id":id,"size":bytes.count,"index":0,"data":bytes.base64EncodedString()]
+            if let encoding { cmd["encoding"] = encoding }
+            try await send(cmd, to: paired)
+            let result = try await reply(paired, id)
+            check(result["op"] as? String == "error", "Accepted invalid or mislabeled handwriting")
+        }
+        try await invalidBase("raw-as-keyed", canonical, nil)
+        try await invalidBase("keyed-as-raw", empty, "pencilKit")
+        try await invalidBase("unknown-format", canonical, "other")
+        try await invalidBase("truncated-raw", Data([0x77,0x72,0x64,0xf0]), "pencilKit")
+        try await send(start("mixed-encoding"), to: paired)
+        _ = try await reply(paired, "mixed-encoding")
+        let part = Data(repeating: 1, count: NativeMapTransfer.chunkSize)
+        try await send(["op":"base","id":"mixed-encoding","index":0,"encoding":"pencilKit",
+                        "size":part.count + 1,"data":part.base64EncodedString()], to: paired)
+        let more = try await reply(paired, "mixed-encoding")
+        check(more["op"] as? String == "needBase" && more["index"] as? Int == 1, "Second raw chunk was not requested")
+        try await send(["op":"base","id":"mixed-encoding","index":1,"size":part.count + 1,"data":"AA=="], to: paired)
+        let mixed = try await reply(paired, "mixed-encoding")
+        check(mixed["op"] as? String == "error", "Accepted two encodings within a single upload")
+        let (first, firstRevision) = try await transfer("dot", empty)
+        let (second, secondRevision) = try await transfer("dot-two", nil, revision: firstRevision)
+        check(first.strokes.count == 1 && second.strokes.count == 2, "Lost or duplicated a stroke using cached map")
+        if #available(macOS 27.0, *) {
+            check(second.strokes[0].id == first.strokes[0].id && second.strokes[1].id != first.strokes[0].id,
+                  "Identical-looking pen-ups need distinct native IDs")
+            func erase(_ id: String, at points: [Double], revision: String) -> [String: Any] {
+                ["id": id, "op": "start", "size": 0, "baseRevision": revision,
+                 "eraser": ["pts": points, "radius": 3] as [String: Any]]
+            }
+            let crossing = [625125.0, 625990, 625125, 626015]
+            try await send(erase("miss-map", at: [1, 1], revision: secondRevision), to: paired)
+            let miss = try await reply(paired, "miss-map")
+            check(miss["op"] as? String == "unchanged" && miss["revision"] == nil, "Eraser miss requested a setter or revision")
+            let (cleared, mapRevision) = try await transfer("hit-map", nil,
+                command: erase("hit-map", at: crossing, revision: secondRevision))
+            check(cleared.strokes.isEmpty, "Whole eraser did not remove both crossing native strokes")
+
+            // The PDF peer must send its own base even when it presents a live
+            // revision from the map. Erase only the overlapping marker in it.
+            let pen = first.strokes[0]
+            let marker = PKStroke(ink: PKInk(.marker, color: .orange), path: pen.path, transform: pen.transform)
+            let pdf = PKDrawing(strokes: [marker, pen])
+            var erasePDF = erase("marker-on-pdf", at: crossing, revision: mapRevision)
+            erasePDF["eraser"] = ["pts": crossing, "radius": 3, "mode": "whole", "markerOnly": true] as [String: Any]
+            let (result, _) = try await transfer("marker-on-pdf", try archiveForBody(pdf.dataRepresentation()),
+                                                 command: erasePDF, client: sibling)
+            check(result.strokes.map(\.id) == [pen.id] && result.strokes[0].ink.inkType == .pen,
+                  "PDF marker-only erasure changed the overlapping pen or reused map ink")
+            for (index, invalid) in [
+                ["pts": [0], "radius": 1], ["pts": [0, 0], "radius": 0], ["pts": [10_000_001, 0], "radius": 1],
+                ["pts": [0, 0], "radius": 1, "mode": "unsupported"]
+            ].enumerated() {
+                let id = "bad-erase-" + String(index)
+                try await send(["id": id, "op": "start", "size": 0, "eraser": invalid], to: paired)
+                let response = try await reply(paired, id)
+                check(response["op"] as? String == "error", "Invalid erase request accepted")
+            }
+            var ambiguous = try start("mixed-operation")
+            ambiguous["eraser"] = ["pts": [1, 1], "radius": 2] as [String: Any]
+            try await send(ambiguous, to: paired)
+            let invalid = try await reply(paired, "mixed-operation")
+            check(invalid["op"] as? String == "error", "A single request accepted conflicting native operations")
+            print("PASS: authenticated whole and marker-only erasing, unchanged misses, PDF/map revision isolation")
+        }
+        let (received, revision) = try await transfer("large", largeMap, revision: "stale")
+        let (cached, latestRevision) = try await transfer("large-cached", nil, revision: revision)
+        check(cached.strokes.count == received.strokes.count + 1, "Large cached map failed to append")
+        try checkLargeMap(archive: largeMap, first: received, reopened: cached, added: 2)
+        print("PASS: streamed " + String(largeMap.count) + "-byte native archive, appended two pen-ups and reopened, with no upload for the second")
+        try await send(start("private", single, latestRevision), to: sibling)
+        let miss = try await reply(sibling, "private")
+        check(miss["op"] as? String == "needBase", "Exposed another peer's cached map")
+        try await send(["op":"cancel", "id":"private"], to: sibling)
+        for (idx, data) in [(1, "AAAA"), (0, "AQID")] {
+            try await send(start("bad-chunk"), to: paired)
+            _ = try await reply(paired, "bad-chunk")
+            try await send(["op":"base","id":"bad-chunk","index":idx,"size":5,"data":data], to: paired)
+            let rejected = try await reply(paired, "bad-chunk")
+            check(rejected["op"] as? String == "error", "Invalid or out-of-order chunks produced a drawing")
+        }
+        try await send(start("early-finish"), to: paired)
+        _ = try await reply(paired, "early-finish")
+        try await send(["op":"finish", "id":"early-finish"], to: paired)
+        let incomplete = try await reply(paired, "early-finish")
+        check(incomplete["op"] as? String == "error", "Acknowledged an incomplete transfer")
+        let foreign = try NSKeyedArchiver.archivedData(withRootObject: "a string" as NSString, requiringSecureCoding: true)
+        try await send(start("wrong-type"), to: paired)
+        _ = try await reply(paired, "wrong-type")
+        try await send(["op":"base", "id":"wrong-type","index":0,"size":foreign.count,"data":foreign.base64EncodedString()], to: paired)
+        let wrongType = try await reply(paired, "wrong-type")
+        check(wrongType["op"] as? String == "error", "Accepted a foreign archive class")
+        var enormous = try start("oversize")
+        enormous["size"] = NativeHandwriting.archiveLimit + 1
+        try await send(enormous, to: paired)
+        let over = try await reply(paired, "oversize")
+        check(over["op"] as? String == "error", "Accepted an archive beyond the memory budget")
+        for invalid in ["[]", strokes, single.replacingOccurrences(of: "0,-45", with: "0,100")] {
+            try await send(start("invalid", invalid), to: paired)
+            let rejected = try await reply(paired, "invalid")
+            check(rejected["op"] as? String == "error", "Invalid stroke yielded a native drawing")
+        }
+        server.mayCopyNativeDrawing = { true }
+        server.writeNativeDrawing = manualWriter
+        check(board.changeCount == before, "Direct handwriting transfer used the clipboard")
         let ok = try await copy(strokes)
         let drawingType = NSPasteboard.PasteboardType(PKAppleDrawingTypeIdentifier as String)
         check(ok["ok"] as? Bool == true && ok["strokes"] as? Int == 2 &&
@@ -220,7 +524,7 @@ import PencilKit
         try checkNativeDrawing(data)
         server.publish(.reset)
         let siblingNext = try await json(sibling)
-        check(siblingNext["reset"] as? Bool == true, "Private copy acknowledgment leaked to sibling")
+        check(siblingNext["reset"] as? Bool == true, "Private stroke or copy result leaked to a sibling")
         _ = try await json(paired)
         sibling.cancel(with: .normalClosure, reason: nil)
         print("PASS: native PencilKit copy, pressure/tilt, dots, stroke geometry, oldest ink format, foreground guard and isolated replies")
@@ -258,19 +562,70 @@ import PencilKit
         print("PASS: native pressure, tilt axes, eraser identity, mouse reset, WebSocket pairing and isolation")
     }
 
+    // Use genuine, independently seeded handwriting samples. Repeated copies of
+    // one stroke compress well and would never exercise the old archive limit.
+    static func largeMapArchive() throws -> Data {
+        var state: UInt64 = 37
+        func sample() -> CGFloat {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return CGFloat(state >> 32) / CGFloat(UInt32.max)
+        }
+        let ink = PKInk(.pen, color: .black)
+        let original = PKDrawing(strokes: (0..<64).map { row in
+            let points = (0..<8192).map { index in
+                PKStrokePoint(location: CGPoint(x: CGFloat(index) + sample(), y: CGFloat(row) * 20 + sample() * 16),
+                              timeOffset: Double(index) / 120, size: CGSize(width: 1 + sample() * 8, height: 1 + sample() * 8),
+                              opacity: 1, force: sample(), azimuth: sample() * 2 * .pi, altitude: sample() * .pi / 2)
+            }
+            return PKStroke(ink: ink, path: PKStrokePath(controlPoints: points, creationDate: Date()))
+        })
+        let archive = try NSKeyedArchiver.archivedData(withRootObject: original as PKDrawingReference, requiringSecureCoding: true)
+        check(archive.count > 6 * 1024 * 1024, "Handwriting fixture is below the former archive limit (" + String(archive.count) + ")")
+        return archive
+    }
+
+    static func checkLargeMap(archive: Data, first: PKDrawing, reopened: PKDrawing, added: Int) throws {
+        let loaded = try NSKeyedUnarchiver.unarchivedObject(ofClass: PKDrawingReference.self, from: archive)! as PKDrawing
+        let old = loaded.strokes, updated = reopened.strokes
+        check(updated.count == old.count + added, "Large map did not retain all strokes after reopening")
+        let firstSave = first.strokes
+        for (n, before) in old.enumerated() {
+            let after = updated[n]
+            if #available(macOS 27.0, *) { check(before.id == after.id, "Changed a large map's preexisting stroke ID") }
+            check(before.path.count == after.path.count && before.transform == after.transform, "Moved existing handwriting")
+            for index in [0, before.path.count / 2, before.path.count - 1] {
+                let p = before.path[index], q = after.path[index]
+                let previous = firstSave[n].path[index]
+                check(q.location == previous.location && q.size == previous.size && q.force == previous.force &&
+                      q.altitude == previous.altitude && q.azimuth == previous.azimuth,
+                      "A cached save rounded a previously stored pen sample a second time")
+                check(p.location == q.location && p.force == q.force && p.azimuth == q.azimuth &&
+                      p.size == q.size && p.altitude == q.altitude && p.opacity == q.opacity,
+                      "Desktop save rounded an existing native pen sample")
+            }
+        }
+        let inserted = updated[old.count], first = inserted.path[0].location.applying(inserted.transform)
+        check(abs(first.x - 625120.375) < 0.01 && abs(first.y - 626000.625) < 0.01, "Misplaced stroke on a large map")
+        check(abs(inserted.path[1].force - 0.88) < 0.01 && abs(inserted.path[1].altitude - .pi / 4) < 0.01,
+              "Lost the tablet's measured pressure or tilt after reopening the large map")
+
+    }
+
     static func main() throws {
         checkInput()
         checkContactPositions()
+        if #available(macOS 14.0, *) { try checkMixedNativeEdits() }
         let token = UUID().uuidString
+        let largeMap = try largeMapArchive()
         let server = try BridgeServer(port: 0, token: token)
         let timeout = DispatchWorkItem { fatalError("Native checks timed out") }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timeout)
         server.onFailure = { error in fatalError(error.localizedDescription) }
         server.onReady = {
             guard let port = server.boundPort else { fatalError("Missing bound port") }
             Task { @MainActor in
                 do {
-                    try await testNetwork(port: port, token: token, server: server)
+                    try await testNetwork(port: port, token: token, server: server, largeMap: largeMap)
                     timeout.cancel()
                     exit(0)
                 } catch { fatalError(error.localizedDescription) }

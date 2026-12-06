@@ -193,6 +193,22 @@ const harness = `<script>
     out.nativeControl = view.z === initialZ;
     ink.setView(beforeZoom);
   });
+  var spreadStart, spreadX, spreadY;
+  later(60, function () {
+    ink.setView({ox:0, oy:0, z:1, minZ:1, maxZ:1, paged:true});
+    spreadStart = __sent.length; spreadX = W / 3; spreadY = H / 2;
+    var t = Date.now();
+    nativeGesture('begin', 1, spreadX, spreadY, t);
+    nativeGesture('move', 1.2, spreadX + 2, spreadY, t + 2);
+    nativeGesture('end', 1.4, spreadX + 3, spreadY, t + 4);
+  });
+  later(60, function () {
+    var spread = __sent.slice(spreadStart).filter(function (m) { return m.t === 'view'; });
+    out.pagedPinch = view.z === 1 && spread.length > 0 &&
+      spread.every(function (m) { return Math.abs(m.hx - spreadX) < 0.001 && Math.abs(m.hy - spreadY) < 0.001; }) &&
+      Math.abs(spread.reduce(function (scale, m) { return scale * m.s; }, 1) - 1.4) < 0.00001;
+    ink.setView(beforeZoom);
+  });
   // 1. plain pen stroke with pressure
   // In a narrow MN5 pane the tool strip scrolls horizontally; Done and the
   // placement grip remain reachable, and open menus clear both native edges.
@@ -292,11 +308,25 @@ const harness = `<script>
     var arc = []; for (var i = 0; i <= 30; i++) { var a = Math.PI + i / 30 * Math.PI / 2; arc.push([600 + 80 * Math.cos(a), 400 + 80 * Math.sin(a)]); }
     stroke(arc);
   });
-  // 5. eraser, partial mode
-  later(50, function () { setTool('eraser'); prefs.eraserMode = 'partial'; });
-  later(30, function () { stroke([[300, 280], [330, 340]]); });
+  // 5. toolbar eraser, including a quick swipe with a new position at lift
+  later(50, function () {
+    tapEl(toolBtn('eraser'));
+    prefs.eraserMode = 'partial';
+    prefs.eraserMarkerOnly = prefs.eraserReturn = true;
+    out.toolbarEraseStart = __sent.length;
+  });
+  later(30, function () { ev('pointerdown', 300, 280); ev('pointerup', 330, 340); });
   // 6. lasso → single shape → drag node 1
-  later(50, function () { setTool('lasso'); });
+  later(50, function () {
+    var msgs = __sent.slice(out.toolbarEraseStart), segments = msgs.filter(function (m) { return m.t === 'erase'; });
+    var end = msgs.find(function (m) { return m.t === 'eraseEnd'; });
+    out.toolbarErased = !!end && end.rear === false && !end.cancelled && segments.length > 0 &&
+      segments.every(function (m, i) { return m.g === end.g && m.rear === false && m.first === (i === 0) &&
+        m.mode === 'partial' && m.markerOnly && m.r === prefs.eraserSizes[prefs.eraserSize]; }) &&
+      segments[segments.length - 1].pts.slice(-2).join(',') === '330,340' && prefs.tool === 'shape';
+    prefs.eraserMarkerOnly = prefs.eraserReturn = false;
+    setTool('lasso');
+  });
   later(30, function () { stroke([[90, 90], [220, 90], [220, 200], [90, 200]]); });
   later(60, function () { out.selShape = !!(sel && sel.shape); stroke([[200, 100], [230, 100], [240, 101]], 'mouse'); });
   // 7. rectangle lasso → multi selection → rotate via handle, copy, paste by tapping
@@ -452,6 +482,12 @@ const harness = `<script>
   later(120, function () {
     var msgs = __sent.slice(out.tabletStart);
     out.tabletErases = msgs.filter(function (m) { return m.t === 'eraseEnd'; }).length;
+    out.rearGroups = msgs.filter(function (m) { return m.t === 'eraseEnd'; }).every(function (end) {
+      var segments = msgs.filter(function (m) { return m.t === 'erase' && m.g === end.g; });
+      return !!end.g && end.rear && !end.cancelled && segments.length > 0 && segments.every(function (m, i) {
+        return m.rear && m.first === (i === 0);
+      });
+    });
     out.tabletStrokes = msgs.filter(function (m) { return m.t === 'stroke'; }).map(function (m) {
       return { sim: m.sim, linearPressure: m.linearPressure, p: m.pts.filter(function (_, i) { return i % 3 === 2; }) };
     });
@@ -486,6 +522,12 @@ const harness = `<script>
     event('pointerup', 240, 0);
     event('lostpointercapture', 240, 0);
     queued.splice(0).forEach(function (cb) { cb(); });
+    defer = false;
+    event('pointerdown', 105, 1);
+    event('pointermove', 236, 1);
+    window.mnTabletCancelContact(true); // The macOS tip-up preceded DOM pointerup.
+    event('pointerup', 236, 0);
+    defer = true;
     // No queued down callback may revive a gesture after focus loss.
     event('pointerdown', 840, 1);
     window.dispatchEvent(new Event('blur'));
@@ -510,6 +552,7 @@ const harness = `<script>
       for (var i = 0; i < m.pts.length; i += 2) xs.push(m.pts[i]);
     });
     out.cancelErases = msgs.filter(function (m) { return m.t === 'eraseEnd'; }).length;
+    out.rearCancelled = msgs.filter(function (m) { return m.t === 'eraseEnd'; }).map(function (m) { return m.cancelled; });
     out.eraseFurthest = Math.max.apply(null, xs);
     out.cancelStrokes = msgs.filter(function (m) { return m.t === 'stroke'; }).map(function (m) { return m.sim; });
   });
@@ -626,7 +669,64 @@ const harness = `<script>
     out.takeoverSent = __sent.slice(out.prefSwitchStart).some(function (m) {
       return m.t === 'prefs' && m.prefs.takeover === false;
     });
+    var savedSurface = surface;
+    surface = 'doc';
+    ev('pointerdown', 400, 365);
+    ev('pointermove', 460, 365);
+    var lid = active.lid;
+    ink.pdfStrokeClip({lid:lid, rect:[380,340,50,50]});
+    var preview = document.createElement('canvas'); preview.width = 500; preview.height = 390;
+    var previewContext = preview.getContext('2d');
+    paintStroke(previewContext, active);
+    out.pdfPreviewClipped = previewContext.getImageData(415,365,1,1).data[3] > 0 &&
+      previewContext.getImageData(445,365,1,1).data[3] === 0;
+    ev('pointerup',460,365);
+    out.pdfContactLid = lid;
+    surface = savedSurface;
+  });
+  later(30, function () {
+    var down = __sent.findIndex(function (m) { return m.t === 'pdfStrokeContact' && m.lid === out.pdfContactLid && m.x === 400 && m.y === 365; });
+    var up = __sent.findIndex(function (m) { return m.t === 'stroke' && m.lid === out.pdfContactLid; });
+    out.pdfContactOrder = down >= 0 && up > down;
     out.heldSwitchStart = __sent.length;
+    var savedActive = active, savedSurface = surface;
+    surface = 'map';
+    active = { pts: [], tiltStrength: 0 };
+    pushPoint(1, 1, 0.2, { tiltX: -3.125, tiltY: 0 });
+    pushPoint(1, 1, 0.6, { tiltX: 32.375, tiltY: -2 });
+    pushPoint(2, 2, 0.6, { tiltX: 0, tiltY: 0 }, true);
+    var nativePen = strokeMsg(active);
+    active = { pts: [], tiltStrength: 0 };
+    pushPoint(1, 1, 0.7, { tiltX: 0, tiltY: 0 });
+    var nativeDot = strokeMsg(active);
+    out.rawPenAngles = [nativePen.rawTilt, nativeDot.rawTilt, !!nativePen.tilt, !!nativeDot.tilt];
+    surface = 'doc';
+    active = {pts: [], tiltStrength: 0};
+    pushPoint(1, 1, 0.35, {tiltX: 12.375, tiltY: -4.625});
+    out.rawPdfAngles = strokeMsg(active).rawTilt;
+    active = savedActive; surface = savedSurface;
+    // A full 192 KiB native chunk must stay out of custom navigation URLs.
+    // Keep the drawing page mounted until the host finishes the pen-up.
+    var transferring = false, chunk = '/'.repeat(256 * 1024);
+    window.mnTabletIsTransferringMap = function () { return transferring; };
+    window.mnTabletMapTransfer = function (request) {
+      if (request.op === 'finish') { transferring = false; mnInkMapIdle(); return; }
+      transferring = true;
+      setTimeout(function () { mnInkMapReply({ id: request.id, op: 'chunk', index: 0, data: chunk }); }, 5);
+    };
+    var original = window.__fakeAddon;
+    window.__fakeAddon = function (batch) {
+      batch.msgs.forEach(function (m) {
+        if (m.t === 'stroke') MNInk.mapTransfer({ id: 'last-dot', op:'start', size:0, origin:{x:5,y:8}, strokes:[{}] });
+        if (m.t === 'mapTransfer') {
+          out.pulledBody = !m.data && m.index === 0 && MNInk.takeMapChunk('unrelated') === null &&
+            MNInk.takeMapChunk(m.ref) === chunk;
+          out.releasedBody = MNInk.takeMapChunk(m.ref) === null;
+          setTimeout(function () { MNInk.mapTransfer({ id: m.id, op:'finish' }); }, 5);
+        }
+      });
+      original(batch);
+    };
     stroke([[600, 600], [600.5, 600.5]], 'pen');
     out.heldBeforeSwitch = !!heldTap;
     prefs.gridSnap = !prefs.gridSnap;
@@ -682,7 +782,7 @@ if (shot) {
   assert.deepEqual(result.errors, []);
   if (scenario === 'full') {
     for (const key of ['optionWheel', 'webPinch', 'controlPinch', 'touchPinch', 'keyZoom', 'inkZoomGuard', 'zoomDelivery',
-      'nativePinch', 'lateNativePinch', 'nativeControl']) {
+      'nativePinch', 'lateNativePinch', 'nativeControl', 'pagedPinch']) {
       assert.equal(result[key], true, key);
     }
     assert.equal(result.bottomLayout, true);
@@ -694,7 +794,10 @@ if (shot) {
     assert.equal(result.quietOnOpen && result.debugVisible && result.quietAfterDebug, true);
     assert.equal(result.afterInvert, 'pen1');
     assert.equal(result.tabletErases, 6);
-    assert.equal(result.cancelErases, 5);
+    assert.equal(result.toolbarErased, true);
+    assert.equal(result.rearGroups, true);
+    assert.equal(result.cancelErases, 6);
+    assert.deepEqual(result.rearCancelled, [true,true,true,true,false,false]);
     assert.equal(result.eraseFurthest, 240);
     assert.deepEqual(result.liftPaths, [[100, 120, 130], [160, 182]]);
     assert.deepEqual(result.capturePaths, [[30, 55], [30, 55]]);
@@ -702,11 +805,15 @@ if (shot) {
     for (const name of ['fixedSizes', 'fixedPosition', 'remoteRecolor']) assert.equal(result[name], true, name);
     assert.deepEqual(result.seam, [[40, 20]]);
     assert.equal(result.retryStable, true);
+    assert.equal(result.pdfContactOrder && result.pdfPreviewClipped, true);
     assert.equal(result.heldBeforeSwitch, true);
+    assert.deepEqual(result.rawPenAngles, [[32.375, -2, 32.375, -2], [0, 0, 0, 0], false, false]);
+    assert.deepEqual(result.rawPdfAngles, [12.375, -4.625, 12.375, -4.625]);
     assert.equal(result.takeoverSent, true);
     assert.equal(result.takeoverUnavailableHidden, true);
     assert.equal(result.nativeCopyScope, true);
-    assert.deepEqual(result.heldSwitch, ['stroke', 'prefs', 'drained']);
+    assert.deepEqual(result.heldSwitch, ['stroke', 'prefs', 'mapTransfer', 'drained']);
+    assert.equal(result.pulledBody && result.releasedBody, true);
     assert.deepEqual(result.drainedPrefKeys, ['gridSnap']);
     assert.equal(result.surfaceSwitch, false);
     assert.deepEqual(result.cancelStrokes, [true]);

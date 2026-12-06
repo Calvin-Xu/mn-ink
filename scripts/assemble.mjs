@@ -41,6 +41,6 @@ export function modules({ dev = false, live = false, bridgeToken, bridgePort } =
       out.push(['web/shared.js', read('addon', 'web', 'shared.js')]);
     }
   }
-  out.push(['web/canvas.html', `var INK_PAGE_HTML = ${JSON.stringify(page({bridgeToken, bridgePort}))};\n`]);
+  out.push(['web/canvas.html', `var INK_PAIRED_TABLET_BUILD = ${!!bridgeToken};\nvar INK_PAGE_HTML = ${JSON.stringify(page({bridgeToken, bridgePort}))};\n`]);
   return out;
 }

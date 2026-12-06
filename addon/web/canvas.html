@@ -346,7 +346,7 @@ function setSlotSize(s, v) {
 // ===========================================================================
 var seq = 0, inflight = null, queue = [];
 var pageId = /*@@INK_PAGE_ID@@*/ null;
-var leavingPage = false;
+var leavingPage = false, exitMessage = null;
 // Tests inject their own transport (scripts/page-test.mjs).
 var transport = window.__inkTransport || function (url) { location.href = url; };
 
@@ -360,9 +360,13 @@ function send(m) {
     flushHeldTap();
     flushPrefs();
     leavingPage = true;
+    // The preceding pen-up may start a merge before the host acks its batch.
+    exitMessage = m;
+    pump();
+    return;
   }
   var last = queue[queue.length - 1];
-  if (last && last.t === m.t && m.t === 'view') {
+  if (last && last.t === m.t && m.t === 'view' && last.hx === m.hx && last.hy === m.hy) {
     // Compose screen transforms around the final anchor. A later pinch
     // also scales the pan and anchor displacement accumulated before it.
     last.dx = m.s * (last.dx + (1 - last.s) * (last.cx - m.cx)) + m.dx;
@@ -377,7 +381,12 @@ function send(m) {
 }
 
 function pump() {
-  if (inflight || !queue.length) return;
+  if (inflight) return;
+  if (!queue.length && exitMessage && !mapChunk && !(window.mnTabletIsTransferringMap && window.mnTabletIsTransferringMap())) {
+    queue.push(exitMessage);
+    exitMessage = null;
+  }
+  if (!queue.length) return;
   var url = 'mnink://m?' + encodeURIComponent(JSON.stringify({ page: pageId, seq: ++seq, msgs: queue }));
   inflight = { seq: seq, msgs: queue, url: url, at: Date.now() };
   queue = [];
@@ -400,8 +409,16 @@ function viewPending() {
 }
 
 // Pan / zoom: predict locally (the grid moves at once), the add-on confirms.
-function sendView(dx, dy, s, cx, cy) {
+function sendView(dx, dy, s, cx, cy, origin) {
   if (leavingPage || !Number.isFinite(s) || s <= 0) return;
+  if (view.paged) {
+    if (s === 1 && !dx && !dy) return;
+    // The paper under the pointer zooms independently. Keep document-space
+    // overlays at their real scale and let that page enforce its zoom limits.
+    flushHeldTap();
+    send({t:'view', dx:dx, dy:dy, s:s, cx:cx, cy:cy, hx:origin ? origin.x : cx, hy:origin ? origin.y : cy});
+    return;
+  }
   var z = view.z;
   var nz = Math.max(view.minZ, Math.min(view.maxZ, z * s));
   if (nz === z && !dx && !dy) return;
@@ -425,6 +442,7 @@ function applyServerView() {
   view.ox = serverView.ox;
   view.oy = serverView.oy;
   view.z = serverView.z;
+  view.paged = !!serverView.paged;
   if (serverView.minZ > 0) view.minZ = serverView.minZ;
   if (serverView.maxZ > 0) view.maxZ = serverView.maxZ;
   serverView = null;
@@ -557,6 +575,11 @@ function paintStroke(c, s, extraAlpha) {
   var info = inkBrushInfo(s.brush);
   var alpha = inkBrushAlpha(s.brush, s.op) * (extraAlpha == null ? 1 : extraAlpha);
   c.save();
+  if (s.pageClip) {
+    c.beginPath();
+    c.rect(s.pageClip[0], s.pageClip[1], s.pageClip[2], s.pageClip[3]);
+    c.clip();
+  }
   if (info.soft) {
     c.shadowColor = s.color;
     c.shadowBlur = Math.max(1, s.size * info.soft * 2);
@@ -1085,6 +1108,7 @@ function canvasDown(e) {
       rulerDrag = { mode: 'move', x0: x, y0: y, rx: ruler.x, ry: ruler.y, a0: ruler.a, finger: true };
     }
     gest = gestureInfo();
+    if (touchPinch && gest) touchPinch.origin = {x:gest.cx, y:gest.cy};
     return;
   }
   if (e.pointerType === 'mouse' && e.button !== 0 && !input.inverted) return;
@@ -1155,7 +1179,8 @@ function canvasMove(e, coalesced, forecast) {
     if (gest && ng && ng.n === gest.n && tapInfo && tapInfo.moved &&
         (!touchPinch || ownsPinch(touchPinch, eventTime(e)))) {
       if (sel) clearSelection(true);
-      sendView(ng.cx - gest.cx, ng.cy - gest.cy, ng.n > 1 && gest.d > 0 ? ng.d / gest.d : 1, gest.cx, gest.cy);
+      sendView(ng.cx - gest.cx, ng.cy - gest.cy, ng.n > 1 && gest.d > 0 ? ng.d / gest.d : 1, gest.cx, gest.cy,
+        ng.n > 1 && touchPinch ? touchPinch.origin : null);
     }
     gest = ng;
     return;
@@ -1230,8 +1255,8 @@ function endTouch(e, cancelled) {
   // Two / three fingers landing together and lifting quickly, away from any
   // pen activity: a deliberate tap, not a hand settling on the screen.
   var deliberate = t.last - t.t < 120 && tend - penAt > 800 && t.t - penAt > 800;
-  if (t.max === 2 && prefs.gestures && deliberate) { send({ t: 'undo' }); toast('撤销'); return; }
-  if (t.max === 3 && prefs.gestures && deliberate) { send({ t: 'redo' }); toast('重做'); return; }
+  if (t.max === 2 && prefs.gestures && deliberate) { send({ t: 'undo' }); return; }
+  if (t.max === 3 && prefs.gestures && deliberate) { send({ t: 'redo' }); return; }
   if (t.max !== 1) return;
   if (consumeTap(t.x, t.y)) return;
   var now = performance.now();
@@ -1280,7 +1305,7 @@ window.mnTabletCancelContact = function (lifted) {
   if (nativeContact) {
     // macOS can report a physical tip-up and proximity exit before WebKit
     // delivers pointerup. Finish those captured samples exactly once.
-    if (lifted && active) endPointer({ pointerId: penId, pointerType: 'pen' }, false);
+    if (lifted && (active || eraser)) endPointer({ pointerId: penId, pointerType: 'pen' }, false);
     else cancelCanvasContact();
   }
 };
@@ -1320,7 +1345,7 @@ function ownsPinch(p, time) {
 function startPinch(source, p, t, canvasHit) {
   var previous = pinches[source];
   if (previous && pinchOwner === previous) previous.end = t;
-  pinches[source] = { source: source, start: t, scale: 1, point: p, onCanvas: canvasHit,
+  pinches[source] = { source: source, start: t, scale: 1, origin: p, point: p, onCanvas: canvasHit,
     blocked: !canvasHit || !!(popover || touches.size || palms.size || penId !== null || leavingPage || document.hidden) };
 }
 function changePinch(source, p, scale, t) {
@@ -1332,7 +1357,7 @@ function changePinch(source, p, scale, t) {
   if (pinchOwner !== pinch && scale === 1) return;
   if (!ownsPinch(pinch, t) || !prepareNavigation()) return;
   var prev = pinch.point;
-  sendView(p.x - prev.x, p.y - prev.y, scale / pinch.scale, prev.x, prev.y);
+  sendView(p.x - prev.x, p.y - prev.y, scale / pinch.scale, prev.x, prev.y, pinch.origin);
   pinch.scale = scale;
   pinch.point = p;
 }
@@ -1399,7 +1424,10 @@ document.addEventListener('keydown', function (e) {
     if (e.target !== document && e.target !== document.body && e.target !== cv) return;
     e.preventDefault();
     if (prepareNavigation()) sendView(0, 0, k === '-' ? 0.8 : 1.25, W / 2, H / 2);
-  } else if (cmd && k === 'z') { e.preventDefault(); send({ t: e.shiftKey ? 'redo' : 'undo' }); }
+  } else if (cmd && k === 'z') {
+    e.preventDefault();
+    send({ t: e.shiftKey ? 'redo' : 'undo', surface: bar.hidden ? undefined : toolbarSurface });
+  }
   else if (cmd && k === 'd' && sel) { e.preventDefault(); send({ t: 'duplicate' }); }
   else if (cmd && k === 'c' && sel) { e.preventDefault(); send({ t: 'copy' }); }
   else if (cmd && k === 'x' && sel) { e.preventDefault(); send({ t: 'cut' }); }
@@ -1458,11 +1486,12 @@ function startTool(e, edge, input) {
       pts: [], shape: null, base: null, p0: null, still: [x, y], t0: performance.now(),
       ruler: edge ? { side: edge.side } : null
     };
+    if (surface === 'doc') send({t:'pdfStrokeContact', lid:active.lid, x:x, y:y});
     pushPoint(x, y, inkPressure(input.pressure), input);
     armHold();
   } else if (tool === 'eraser') {
     if (sel) clearSelection(true);
-    eraser = { g: 'e' + Date.now(), buf: [[x, y]], sentAt: 0, inverted: input.inverted };
+    eraser = { g: 'e' + (++lidSeq), buf: [[x, y]], sentAt: 0, inverted: input.inverted, first:true };
     cursor = [x, y];
     flushEraser(true);
   } else if (tool === 'lasso') {
@@ -1476,16 +1505,26 @@ function startTool(e, edge, input) {
   }
 }
 
-function pushPoint(x, y, p, input) {
+function pushPoint(x, y, p, input, holdLast) {
   if (active.ruler) {
     var q = onRuler(x, y, active.ruler.side, active.size / 2);
     x = q[0]; y = q[1];
   }
   var count = active.pts.length, last = active.pts[count - 1];
   var replace = last && last[0] === x && last[1] === y;
+  var i = (count - (replace ? 1 : 0)) * 2;
+  var measured = input && Number.isFinite(input.tiltX) && Number.isFinite(input.tiltY);
+  // PencilKit records the pen's orientation independently of the brush shape.
+  var rawMeasured = measured && !(holdLast && active.rawTilt);
+  if (rawMeasured || active.rawTilt) {
+    var angles = active.rawTilt || (active.rawTilt = new Array(count * 2).fill(0));
+    var txRaw = rawMeasured ? Math.max(-90, Math.min(90, input.tiltX)) : angles[angles.length - 2];
+    var tyRaw = rawMeasured ? Math.max(-90, Math.min(90, input.tiltY)) : angles[angles.length - 1];
+    angles[i] = txRaw; angles[i + 1] = tyRaw;
+  }
   if (active.tiltStrength > 0) {
     var previous = active.tilt, tx = 0, ty = 0;
-    if (input && Number.isFinite(input.tiltX) && Number.isFinite(input.tiltY)) {
+    if (measured && !(holdLast && previous)) {
       tx = Math.max(-90, Math.min(90, Math.round(input.tiltX * 10) / 10));
       ty = Math.max(-90, Math.min(90, Math.round(input.tiltY * 10) / 10));
     } else if (previous) {
@@ -1493,7 +1532,6 @@ function pushPoint(x, y, p, input) {
     }
     if (!previous && (tx || ty)) active.tilt = new Array(count * 2).fill(0);
     if (active.tilt) {
-      var i = (count - (replace ? 1 : 0)) * 2;
       active.tilt[i] = tx; active.tilt[i + 1] = ty;
     }
   }
@@ -1575,7 +1613,7 @@ function moveTool(e) {
       active.linearPressure = true;
       active.pts.forEach(function (point) { point[2] = p; });
     }
-    pushPoint(x, y, p, holdPressure && active.tilt ? null : input);
+    pushPoint(x, y, p, input, holdPressure);
     if (Math.hypot(x - active.still[0], y - active.still[1]) > 4) {
       active.still = [x, y];
       armHold();
@@ -1651,13 +1689,17 @@ function strokeMsg(s) {
   if (s.shape) {
     s.shape.pts.forEach(function (p) { flat.push(round(p[0]), round(p[1]), 0.5); });
   } else {
-    if (s.pts.length === 1 && !s.tilt) s.pts.push([s.pts[0][0] + 0.5, s.pts[0][1] + 0.5, s.pts[0][2]]);
+    if (s.pts.length === 1 && !s.tilt) {
+      s.pts.push([s.pts[0][0] + 0.5, s.pts[0][1] + 0.5, s.pts[0][2]]);
+      if (s.rawTilt) s.rawTilt.push(s.rawTilt[0], s.rawTilt[1]);
+    }
     s.pts.forEach(function (p) { flat.push(round(p[0]), round(p[1]), Math.round(p[2] * 10000) / 10000); });
   }
   return {
     t: 'stroke', lid: s.lid, tool: s.tool, b: s.brush, color: s.color, size: s.size, op: s.op,
     ps: s.shape ? null : s.ps, sim: s.sim, linearPressure: !s.shape && s.linearPressure,
     tilt: s.shape ? undefined : s.tilt, tiltStrength: !s.shape && s.tilt ? s.tiltStrength : undefined,
+    rawTilt: s.shape ? undefined : s.rawTilt,
     shape: !!s.shape, closed: !!(s.shape && s.shape.closed), dash: !!(s.shape && s.dash), pts: flat
   };
 }
@@ -1747,9 +1789,14 @@ function endTool(e, cancelled) {
     var inverted = eraser.inverted;
     // Applied erases form one undo group. Discard any unflushed tail after an
     // interrupted contact, and close the group without extending the erasure.
-    if (!cancelled) flushEraser(true);
+    if (!cancelled) {
+      if (e.type === 'pointerup' && e.clientX >= 0 && e.clientX < W && e.clientY >= 0 && e.clientY < H)
+        eraser.buf.push([e.clientX, e.clientY]);
+      flushEraser(true);
+    }
+    var gestureId = eraser.g;
     eraser = null;
-    send({ t: 'eraseEnd' });
+    send({ t: 'eraseEnd', g:gestureId, rear:!!inverted, cancelled:!!cancelled });
     if (inverted || e.pointerType !== 'mouse') cursor = null;
     if (!cancelled && !inverted && prefs.eraserReturn && prevTool) setTool(prevTool);
   } else if (lasso) {
@@ -1798,8 +1845,10 @@ function flushEraser(force) {
   eraser.sentAt = now;
   send({
     t: 'erase', g: eraser.g, r: prefs.eraserSizes[prefs.eraserSize], pts: flat,
+    rear:!!eraser.inverted, first:eraser.first,
     mode: prefs.eraserMode, markerOnly: prefs.eraserMarkerOnly
   });
+  eraser.first = false;
 }
 
 function setEyedropMode(enabled) {
@@ -2183,14 +2232,14 @@ function renderBar() {
   tap(gb, function () { togglePopover('settings', gb); });
   tools.appendChild(gb);
   var u = el('button', 'btn', ICONS.undo);
-  u.title = '撤销（与 MarginNote 共用）⌘Z';
+  u.title = '撤销 ⌘Z';
   u.disabled = !hist.canUndo;
-  tap(u, function () { send({ t: 'undo' }); });
+  tap(u, function () { send({ t: 'undo', surface: toolbarSurface }); });
   tools.appendChild(u);
   var r = el('button', 'btn', ICONS.redo);
   r.title = '重做 ⇧⌘Z';
   r.disabled = !hist.canRedo;
-  tap(r, function () { send({ t: 'redo' }); });
+  tap(r, function () { send({ t: 'redo', surface: toolbarSurface }); });
   tools.appendChild(r);
 
   layoutVerticalBar();
@@ -2806,7 +2855,31 @@ function flatToPts(flat) {
   return out;
 }
 
-window.ink = {
+window.mnInkNativeStrokeCapability = function (enabled, nativeErase) {
+  send({ t: 'nativeStrokeCapability', enabled: enabled, nativeErase: nativeErase === true });
+};
+window.mnInkTabletListening = function (listening, permission) {
+  send({t: 'tabletListening', listening: listening, permission: permission});
+};
+var mapChunk = null, chunkSerial = 0;
+window.mnInkMapIdle = function () { mapChunk = null; pump(); };
+window.mnInkMapReply = function (reply) {
+  var message = { t: 'mapTransfer', id: reply.id, op: reply.op };
+  if (reply.op === 'chunk') {
+    // This page has one outstanding read. Keep the bytes out of the custom URL.
+    var ref = 'chunk-' + (++chunkSerial).toString(36);
+    mapChunk = { ref: ref, data: reply.data };
+    message.ref = ref;
+    message.index = reply.index;
+  } else if (reply.op === 'needBase') {
+    message.index = reply.index;
+    if (reply.rawDrawingLimit) message.rawDrawingLimit = reply.rawDrawingLimit;
+  } else if (reply.op === 'result') { message.size = reply.size; message.revision = reply.revision; }
+  else if (reply.op === 'error') message.error = reply.error;
+  send(message);
+};
+
+window.MNInk = window.ink = {
   ack: function (n) {
     if (inflight && inflight.seq === n) {
       inflight = null;
@@ -2940,6 +3013,20 @@ window.ink = {
   nativeHandwriting: function (drawing) {
     if (window.mnTabletSendHandwriting) window.mnTabletSendHandwriting(drawing);
   },
+  mapTransfer: function (request) {
+    if (window.mnTabletMapTransfer) window.mnTabletMapTransfer(request);
+    else if (request && request.op === 'start') window.mnInkMapReply({ id: request.id, op: 'error', error: '平板桥接不可用' });
+  },
+  takeMapChunk: function (ref) {
+    if (!mapChunk || mapChunk.ref !== ref) return null;
+    var data = mapChunk.data;
+    mapChunk = null;
+    return data;
+  },
+  pdfStrokeClip: function (o) {
+    var stroke = active && active.lid === o.lid ? active : pending.get(o.lid);
+    if (stroke) { stroke.pageClip = o.rect; schedule(); }
+  },
   committed: function (o) {
     if (o.state) ink.state(o.state);
     if (o.erased) {
@@ -2995,6 +3082,8 @@ window.ink = {
 resize();
 renderBar();
 send({ t: 'ready' });
+if (window.mnTabletCanTransferMap && window.mnTabletCanTransferMap())
+  window.mnInkNativeStrokeCapability(true, window.mnTabletCanEraseNative && window.mnTabletCanEraseNative());
 </script>
 </body>
 </html>

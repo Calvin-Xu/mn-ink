@@ -116,6 +116,7 @@ function inkSaveMeta(label) {
   if (!store || store.file) return;
   var note = inkStorageNote();
   if (!note) return;
+  store.historyGeneration = (store.historyGeneration || 0) + 1;
   UndoManager.sharedInstance().undoGrouping('MN Ink: ' + (label || '图层'), store.topicId, function () {
     var c = note.comments || [];
     for (var i = c.length - 1; i >= 0; i--) {
@@ -338,6 +339,7 @@ function inkStorageNote() {
 function inkCommit(label) {
   var store = INK_STORE;
   if (!store || !Object.keys(store.dirty).length) return;
+  store.historyGeneration = (store.historyGeneration || 0) + 1;
   var note = store.file ? null : inkStorageNote(); // may mark every group dirty
   if (!note) {
     inkSaveFile();

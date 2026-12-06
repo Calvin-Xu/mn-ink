@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
-const client = readFileSync(new URL('../addon/web/tablet-bridge.js', import.meta.url), 'utf8')
+const shared = readFileSync(new URL('../addon/web/shared.js', import.meta.url), 'utf8');
+const client = shared + '\n' + readFileSync(new URL('../addon/web/tablet-bridge.js', import.meta.url), 'utf8')
   .replace('/*@@TABLET_PAIRING@@*/ null', JSON.stringify({ token: 'fixture', port: 1 }));
 
 // Model DOM and socket delivery independently. Native events keep their
@@ -16,7 +17,7 @@ function fixture() {
   vm.runInNewContext(client, {
     window, Event, document: { hidden: false, addEventListener(type, callback) { listeners.set(type, callback); } },
     Date: { now: () => origin + now }, performance: { now: () => now },
-    WebSocket: class { constructor() { peer = this; } send(text) { sent.push(JSON.parse(text)); } },
+    WebSocket: class { constructor() { peer = this; } send(text) { sent.push(JSON.parse(text)); } close() { this.onclose(); } },
     setTimeout(callback, delay) { timers.set(++serial, { at: now + delay, callback }); return serial; },
     clearTimeout(id) { timers.delete(id); },
   });
@@ -92,6 +93,115 @@ test('native copy requires the authenticated capability and a user action, and r
   disconnect();
   assert.equal(replies[2].id, interrupted);
   assert.equal(w.mnTabletCanCopyHandwriting(), false);
+});
+
+const strokes = [{ ink: 'pen', pts: [0, 0, 0.6, 3, 2], tilt: [15, 10] }];
+const origin = { x: 12, y: 4 };
+
+test('map streaming negotiates a distinct capability and sends one bounded chunk at a time', () => {
+  const { window: w, message, sent, disconnect } = fixture(), replies = [], changes = [];
+  w.mnInkMapReply = m => replies.push(JSON.parse(JSON.stringify(m)));
+  w.mnInkNativeStrokeCapability = b => changes.push(b);
+  const start = (id, extra = {}) => w.mnTabletMapTransfer({ id, op: 'start', size: 0, origin, strokes, ...extra });
+  message({ ready: true, nativeHandwriting: true, mergeNativeStroke: true });
+  start('needs-update');
+  message({ ready: true, mapTransfer: true });
+  start('A', { baseRevision: 'previous', base: 'whole-map-data' });
+  start('A'); start('B');
+  const wire = sent[0].mapTransfer.id;
+  assert.deepEqual(sent[0].mapTransfer, { op:'start', id:wire, size:0, origin, strokes, baseRevision:'previous' });
+  message({ mapTransfer: { id:'unrelated', op:'error' } });
+  message({ mapTransfer: { id:wire, op:'needBase', index:0 } });
+  const chunk = 'A'.repeat(256 * 1024);
+  w.mnTabletMapTransfer({ id:'A', op:'base', index:0, size:196608, data:chunk });
+  assert.equal(sent[1].mapTransfer.data.length, 256 * 1024);
+  message({ mapTransfer: { id:wire, op:'result', size:196608, revision:'new' } });
+  w.mnTabletMapTransfer({ id:'A', op:'read', index:0 });
+  message({ mapTransfer: { id:wire, op:'chunk', index:0, data:chunk } });
+  assert.equal(replies.at(-1).data, chunk);
+  w.mnTabletMapTransfer({ id:'A', op:'finish' });
+  assert.deepEqual(sent[3], {mapTransfer:{id:wire,op:'finish'}});
+  assert.equal(w.mnTabletIsTransferringMap(), false);
+  start('A', {baseRevision:'new'});
+  assert.notEqual(sent[4].mapTransfer.id, wire);
+  message({ mapTransfer: { id:wire, op:'error', error:'stale' } });
+  assert.equal(w.mnTabletIsTransferringMap(), true);
+  disconnect();
+  assert.deepEqual(changes, [true, false]);
+  assert.deepEqual(replies.map(r => [r.id, r.op]), [
+    ['needs-update','error'], ['B','error'], ['A','needBase'], ['A','result'], ['A','chunk'], ['A','error']
+  ]);
+});
+
+test('the paired page relays the negotiated raw drawing format only for the matching job and budget', () => {
+  const {window:w, message, sent} = fixture(), replies = [];
+  w.mnInkMapReply = reply => replies.push(reply);
+  message({ready:true, mapTransfer:true});
+  function begin(id, offer) {
+    w.mnTabletMapTransfer({id, op:'start', size:0, origin, strokes});
+    const wire = sent.at(-1).mapTransfer.id;
+    message({mapTransfer:{id:wire, op:'needBase', index:0, rawDrawingLimit:offer}});
+    return wire;
+  }
+  const base = {op:'base', index:0, size:3, data:'AAAA', encoding:'pencilKit'};
+  begin('raw', 1024);
+  assert.equal(replies.at(-1).rawDrawingLimit, 1024);
+  w.mnTabletMapTransfer({...base, id:'raw'});
+  assert.equal(sent.at(-1).mapTransfer.encoding, 'pencilKit');
+  w.mnTabletMapTransfer({id:'raw', op:'cancel'});
+  for (const limit of [undefined, 2]) {
+    begin('legacy', limit);
+    w.mnTabletMapTransfer({...base, id:'legacy'});
+    assert.equal(replies.at(-1).op, 'error');
+    assert.equal(sent.at(-1).mapTransfer.op, 'cancel');
+  }
+});
+
+test('map streaming rejects invalid chunks and times out idle jobs', () => {
+  const { window: w, message, sent, advance } = fixture(), replies = [];
+  w.mnInkMapReply = m => replies.push(m);
+  message({ready:true,mapTransfer:true});
+  for (const [id, data] of [['badChunk','!AAA'],['oversized','A'.repeat(256 * 1024 + 4)]]) {
+    w.mnTabletMapTransfer({ id,op:'start',size:0,origin,strokes });
+    w.mnTabletMapTransfer({ id,op:'base',index:0,size:33,data });
+    assert.equal(replies.at(-1).op, 'error');
+    assert.equal(sent.at(-1).mapTransfer.op, 'cancel');
+  }
+  w.mnTabletMapTransfer({ id:'late',op:'start',size:0,origin,strokes });
+  const id = sent.at(-1).mapTransfer.id;
+  advance(121000);
+  assert.equal(replies.at(-1).id, 'late');
+  assert.equal(w.mnTabletIsTransferringMap(), false);
+  const count = replies.length;
+  message({mapTransfer:{id,op:'chunk',index:0,data:'AAAA'}});
+  assert.equal(replies.length, count);
+});
+
+test('native erase waits for its own capability, validates the path and retires misses without a setter or finish message', () => {
+  const {window:w, message, sent} = fixture(), replies = [], changes = [];
+  w.mnInkMapReply = msg => replies.push({...msg});
+  w.mnInkNativeStrokeCapability = (draw, erase) => changes.push([draw,erase]);
+  const eraser = {radius:5, pts:[4,3,2,5], mode:'whole', markerOnly:false};
+  const start = (id, fields) => w.mnTabletMapTransfer({id,op:'start',size:0,eraser,...fields});
+  message({ready:true,mapTransfer:true});
+  start('old');
+  assert.equal(sent.length, 0);
+  message({ready:true,mapTransfer:true,nativeErase:true});
+  start('mixed',{strokes:[{}]});
+  start('radius',{eraser:{...eraser,radius:0}});
+  start('odd',{eraser:{...eraser,pts:[1]}});
+  assert.equal(sent.length, 0);
+  start('rear',{baseRevision:'last'});
+  const command = sent[0].mapTransfer;
+  assert.deepEqual(command.eraser, eraser);
+  assert.equal(command.strokes, undefined);
+  assert.equal(command.origin, undefined);
+  assert.equal(command.baseRevision, 'last');
+  message({mapTransfer:{id:command.id,op:'unchanged'}});
+  assert.equal(w.mnTabletIsTransferringMap(), false);
+  assert.deepEqual(replies.at(-1), {id:'rear',op:'unchanged'});
+  assert.deepEqual(changes, [[true,false],[true,true]]);
+  assert.equal(sent.length, 1);
 });
 
 for (const kind of ['pen', 'mouse', 'touch']) {

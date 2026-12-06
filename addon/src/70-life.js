@@ -7,8 +7,8 @@
 //   back (MarginNote undo / redo, iCloud sync).
 // - MarginNote's pen buttons (mind map toolbar squiggle, PDF tool picker pen)
 //   get an extra target: tapping them opens MN Ink instead (switchable).
-// - While MN Ink is open, MarginNote's own pen is switched back to the
-//   selection tool, so the two never write at the same time.
+// - The paired Mac overlay keeps MarginNote's native handwriting canvas open.
+//   Classic overlays switch the host pen back to selection while drawing.
 // ---------------------------------------------------------------------------
 
 var INK_TIMER = null;
@@ -21,6 +21,7 @@ var INK_MN = { map: null, doc: null }; // found MarginNote tool buttons
 // (Survives a hot reload.)
 var INK_MN_ORIG = (typeof INK_MN_ORIG !== 'undefined' && INK_MN_ORIG) || { map: null, doc: null };
 var INK_MN_NATIVE = (typeof INK_MN_NATIVE !== 'undefined' && INK_MN_NATIVE) || null; // { at } while MN's own pen is in use
+var INK_MAP_WRITE = null; // Activation state for the current window, notebook and visible map host.
 
 function inkStartTimer(addon) {
   inkStopTimer();
@@ -41,7 +42,7 @@ function inkTick(addon) {
   // Mind maps only need a slow pulse; PDFs recycle page views on scroll.
   if (!docShown && INK_TICKS % 4 !== 0) return;
   var views = inkSync(addon);
-  if (!views) { if (INK_UI) inkCloseOverlay(); return; }
+  if (!views) { if (INK_UI && !inkHoldNativeMapPage(INK_PANES.map, null) && !inkHoldNativeMapPage(INK_PANES.doc, null)) inkCloseOverlay(); return; }
   if (INK_UI && INK_UI.addon === addon) {
     if (INK_UI.topicId !== views.topicId) inkCloseOverlay();
     else inkReconcilePages(addon, views);
@@ -54,10 +55,10 @@ function inkTick(addon) {
   }
   if (INK_TICKS % 8 === 0) inkHookMNPens(addon, views);
   if (INK_TICKS % 4 === 0) inkCheckMNNative(addon, views);
-  if (INK_PANES.map && INK_TICKS % 4 === 0) inkWithPage(INK_PANES.map, function () {
+  if (views.map && INK_PANES.map && INK_TICKS % 4 === 0) inkWithPage(INK_PANES.map, function () {
     inkPushCards(Object.assign({}, views, { active: views.map }), false);
   });
-  if (INK_UI) inkGuardMNPen(addon, true);
+  if (INK_UI) inkGuardMNPen(addon, true, views);
 }
 
 // ---- MarginNote's own tools ---------------------------------------------------
@@ -120,7 +121,7 @@ function inkFindSharedPen(root) {
     if (v.allTargets && v.actionsForTargetForControlEvent && v.addTargetActionForControlEvents &&
         v.removeTargetActionForControlEvents && v.sendActionsForControlEvents &&
         String(inkMember(v, 'accessibilityIdentifier')) === 'pencil.tip') return v;
-    if (/^(MindMapCanvas|WKWebView|PDFPageScrollView|PKCanvasView)$/.test(inkClassName(v))) return null;
+    if (/^(MindMapCanvas|WKWebView|PDFPageScrollView|PKCanvasView|MNHandwritingCanvasView)$/.test(inkClassName(v))) return null;
     var children = v.subviews || [];
     for (var i = 0; i < children.length; i++) {
       var hit = walk(children[i], depth + 1);
@@ -209,6 +210,102 @@ function inkRestoreMNActions(k) {
   if (o.selected != null) o.pen.selected = o.selected;
 }
 
+function inkPairedMacScene() {
+  return typeof INK_PAIRED_TABLET_BUILD !== 'undefined' && INK_PAIRED_TABLET_BUILD &&
+    inkApp().osType === 2 && parseInt(inkApp().appVersion, 10) >= 5;
+}
+
+function inkKeepsNativeScene(views) {
+  return !!(views && (inkMapHandwriting(views.map) || views.doc && (views.doc.handwriting || views.doc.pagedHandwriting)));
+}
+
+// The built-in handwriting scenario is "write". Custom templates may omit
+// it. immersiveMode is a boolean, so only the mounted canvas confirms readiness.
+function inkRequestMNWrite(sc) {
+  if (parseInt(inkApp().appVersion, 10) < 5 || !sc || typeof sc.setImmersiveMode !== 'function') return false;
+  try {
+    return !!sc.setImmersiveMode('write');
+  } catch (e) {
+    inkLog('native handwriting scenario: ' + e);
+    return false;
+  }
+}
+
+function inkEnsureNativeSurface(ui, views, needsCanvas, key) {
+  if (ui.surface !== 'doc') return inkEnsureNativeMap(ui, views, needsCanvas);
+  var doc = views && views.doc;
+  if (!ui.nativeStrokeCapability || !ui.macHost || INK_PANES.doc !== ui || INK_MN_NATIVE ||
+      !doc || views.topicId !== ui.topicId || doc.host !== ui.host || doc.md5 !== ui.md5) return false;
+  var canvas = key && doc.paged ? inkDocHandwritingForKey(doc, key) : doc.handwriting;
+  if (!key && doc.pagedHandwriting) return true;
+  if (canvas) {
+    ui.docWriteRequested = 0;
+    return typeof canvas.performSelector === 'function' && typeof canvas.performSelectorWithObject === 'function';
+  }
+  if (!needsCanvas && inkKeepsNativeScene(views)) return false;
+  if (!INK_CLOSING && (!ui.docWriteRequested || needsCanvas && Date.now() - ui.docWriteRequested > 5000)) {
+    ui.docWriteRequested = Date.now();
+    inkRequestMNWrite(views.sc);
+  }
+  return false;
+}
+
+function inkAwaitingNativeSurface(ui, views) {
+  if (ui.surface !== 'doc') return inkAwaitingMapCanvas(ui, views);
+  if (INK_PANES.doc !== ui || !ui.docWriteRequested || !ui.nativeStrokeCapability || INK_MN_NATIVE || INK_CLOSING ||
+      Date.now() - ui.docWriteRequested > 15000) return false;
+  var sc = views ? views.sc : inkStudy(ui.addon);
+  var dc = sc && sc.readerController && sc.readerController.currentDocumentController;
+  return !!(dc && sc.notebookController && String(sc.notebookController.notebookId) === ui.topicId &&
+    dc.view === ui.host && String(dc.docMd5) === ui.md5);
+}
+
+function inkEnsureNativeMap(ui, views, needsCanvas) {
+  if (!ui || ui.surface !== 'map' || !ui.macHost || ui.nativeStrokeCapability !== true ||
+      INK_PANES.map !== ui || INK_MN_NATIVE || !views || views.topicId !== ui.topicId ||
+      !views.map || views.map.host !== ui.host || !views.map.scroll) return false;
+
+  if (!INK_MAP_WRITE || INK_MAP_WRITE.addon !== ui.addon || INK_MAP_WRITE.topicId !== ui.topicId || INK_MAP_WRITE.host !== ui.host) {
+    INK_MAP_WRITE = { addon: ui.addon, topicId: ui.topicId, host: ui.host, requested: false, active: false, attempts: 0 };
+  }
+  var state = INK_MAP_WRITE, canvas = inkMapHandwriting(views.map);
+  if (canvas) {
+    state.active = typeof canvas.performSelector === 'function' && typeof canvas.performSelectorWithObject === 'function';
+    state.requested = false;
+    state.attempts = 0;
+    return state.active;
+  }
+  if (!needsCanvas && inkKeepsNativeScene(views)) return false;
+  if (INK_CLOSING || typeof views.sc.setImmersiveMode !== 'function' || parseInt(inkApp().appVersion, 10) < 5) return false;
+  var now = Date.now();
+  if (state.requested && (!needsCanvas || now - state.started < Math.min(30000, state.attempts * 5000))) return false;
+  state.requested = true;
+  state.started = now;
+  state.attempts++;
+  // Layout callbacks can reenter us while the host is replacing its views.
+  state.active = true;
+  var accepted = inkRequestMNWrite(views.sc);
+  if (state.requested) state.active = accepted;
+  return false;
+}
+
+// A pending stroke can safely wait only for the visible host it was captured
+// on. A temporarily empty view tree is common while switching scenarios.
+function inkAwaitingMapCanvas(ui, views) {
+  if (INK_PANES.map !== ui || !ui.nativeStrokeCapability || INK_MN_NATIVE || INK_CLOSING) return false;
+  var sc = views ? views.sc : inkStudy(ui.addon);
+  if (!sc || typeof sc.setImmersiveMode !== 'function' || parseInt(inkApp().appVersion, 10) < 5) return false;
+  if (views && views.map) return views.topicId === ui.topicId && views.map.host === ui.host;
+  var nc = sc.notebookController;
+  return !!(nc && String(nc.notebookId) === ui.topicId && nc.mindmapView === ui.host && inkVisible(ui.host));
+}
+
+function inkHoldNativeMapPage(ui, views) {
+  if (!ui || !ui.nativeOrder || !ui.nativeOrder.length) return false;
+  var job = ui.nativeStrokes[ui.nativeOrder[0]];
+  return !!(job && (job.mapDrawing || job.pageDrawing) && inkAwaitingNativeSurface(ui, views));
+}
+
 // "Use MarginNote's own pen" (to edit handwriting written with it): close MN
 // Ink, give the button back its own action and press it. The takeover comes
 // back once MarginNote's handwriting mode is left.
@@ -219,6 +316,7 @@ function inkUseMNPen(addon) {
   if (!views) return;
   INK_MN_NATIVE = { at: Date.now(), kind: kind };
   inkHookMNPens(addon, views);
+  if (inkRequestMNWrite(views.sc)) return;
   var t = inkNativeModeTools(kind);
   if (t && t.pen.window && inkNativePenActions(t.pen).length) {
     if (!t.pen.selected) t.pen.sendActionsForControlEvents(1 << 6);
@@ -245,11 +343,32 @@ function inkCheckMNNative(addon, views) {
 }
 
 // Back to MarginNote's selection tool if its pen is on.
-function inkGuardMNPen(addon, observing) {
+function inkGuardMNPen(addon, observing, views) {
   if (INK_MN_NATIVE) return false;
   var switched = false;
+  var map = INK_PANES.map;
+  var page = INK_PANES.doc;
+  // Opening an overlay precedes the bridge handshake. In a paired Mac build
+  // the host's pen keeps its drawing mounted for both panes, including when
+  // only the map is present. Sending Hand here removes our native target.
+  var paired = inkPairedMacScene() || [map, page].some(function (ui) {
+    return ui && ui.addon === addon && ui.macHost && (ui.nativeBridgeBuild || ui.nativeStrokeCapability);
+  });
+  if (paired && (!observing || inkKeepsNativeScene(views) ||
+      !(map && map.nativeStrokeCapability || page && page.nativeStrokeCapability))) return false;
+  var nativeMap = map && map.nativeStrokeCapability === true && INK_MAP_WRITE && INK_MAP_WRITE.active &&
+    INK_MAP_WRITE.addon === addon && INK_MAP_WRITE.topicId === map.topicId;
+  if (nativeMap && views) {
+    nativeMap = !!inkMapHandwriting(views.map) || inkHoldNativeMapPage(map, views) ||
+      Date.now() - (INK_MAP_WRITE.started || 0) < 2500;
+  }
+  var nativeDoc = page && page.nativeStrokeCapability && ((views && views.doc && (views.doc.handwriting || views.doc.pagedHandwriting)) ||
+    (page.docWriteRequested && Date.now() - page.docWriteRequested < 2500));
   ['map', 'doc'].forEach(function (k) {
     var t = INK_MN[k];
+    // The paired bridge uses MarginNote's existing handwriting layer. MN5
+    // shares its writing scenario across panes; either pen can look selected.
+    if (nativeMap && (k === 'map' || parseInt(inkApp().appVersion, 10) >= 5) || nativeDoc) return;
     // A button whose own action we took off cannot have entered MarginNote's
     // mode (its "selected" look is ours); pressing the already selected hand
     // would only open the hand's settings.
@@ -318,6 +437,7 @@ function inkNotebookWillOpen(addon, topicid) {
 }
 
 function inkNotebookWillClose(addon, topicid) {
+  if (INK_MAP_WRITE && INK_MAP_WRITE.addon === addon && INK_MAP_WRITE.topicId === String(topicid)) INK_MAP_WRITE = null;
   inkCloseOverlay();
   inkStopTimer();
   inkRestoreMNActions('map');

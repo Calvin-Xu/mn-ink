@@ -1,5 +1,48 @@
 # Changelog
 
+## v0.5.20 — 2026-12-06 · macOS tablet fork
+
+- Write on either page of a facing-page PDF or in horizontal single-page reading mode. Each stroke saves to the page and native handwriting layer under the pen.
+- Clip the pen preview to the visible page. If the pen crosses a page boundary or the page moves during a stroke, lift and start a new stroke.
+
+## v0.5.19 — 2026-12-06 · macOS tablet fork
+
+- Preserve measured PDF pen angles even for brushes with no tilt response. Report missing tablet input permission when the bridge connects.
+- Recheck the destination and its current handwriting after writing the recovery record. Preserve a synced iPad edit that arrives during that write.
+
+## v0.5.18 — 2026-12-06 · macOS tablet fork
+
+- Open the installed bridge when a paired drawing session starts without a connection. Keep the first stroke at its original position while the helper connects.
+- Use MN Ink’s toolbar eraser or the XPPen rear tip on the default layer to erase native handwriting on macOS 27 or later.
+- Undo and redo up to 20 consecutive native edits per pane. Large drawings keep a shorter history. A change synced from another device invalidates earlier snapshots.
+- Refresh PDF page geometry across a zoomed page turn or document switch.
+
+## v0.5.17 — 2026-12-06 · macOS tablet fork
+
+- Keep MarginNote’s handwriting canvas active automatically when opening MN Ink or moving between panes.
+- Preserve existing nib dimensions, pressure and tilt on uncached saves when MarginNote and the paired bridge support full-precision PencilKit transfers.
+
+## v0.5.16 — 2026-12-06 · macOS tablet fork
+
+- Verify which canvas owns the mind-map background before saving a stroke. When MarginNote displays a card editor or multiple maps during a transition, a queued stroke can only reach its original map.
+
+## v0.5.15 — 2026-12-06 · macOS tablet fork
+
+- Save default-layer freehand ink on vertically arranged PDF pages directly to MarginNote’s native handwriting. Check the live document, page and coordinates before applying each stroke.
+- Preserve native fountain-pen strokes, partial erasures and lasso moves when adding new tablet handwriting. Use PencilKit’s full-precision representation for bridge output.
+- On macOS 27 or later, flip the stylus to erase native ink on either pane. Honor partial, whole-stroke and marker-only erasing. The MN Ink toolbar can undo or redo the latest native edit independently in each pane.
+- Retry interrupted transfers against the current drawing on the same surface. Keep recovery records when MarginNote cannot confirm a native save.
+
+## v0.5.14 — 2026-12-06 · macOS tablet fork
+
+- Keep default-layer strokes queued at their original coordinates while MarginNote rebuilds the same mind map. Recognize nested writing canvases and retry activation when the earlier canvas disappears.
+- Save native handwriting layers larger than 6 MiB through an authenticated, chunked PencilKit transfer. Subsequent pen-ups reuse the last confirmed revision when the live drawing still matches.
+
+## v0.5.13 — 2026-12-06 · macOS tablet fork
+
+- Save default-layer freehand mind-map strokes directly as native PencilKit handwriting at pen-up. The paired helper preserves pressure, tilt and nib size. Previous strokes keep their native identities.
+- Detect and activate the MarginNote 5 handwriting canvas automatically. Native saves verify the destination and current drawing before applying an edit.
+
 ## v0.5.12 — 2026-12-06 · macOS tablet fork
 
 - Copy a mind-map lasso selection as editable PencilKit handwriting. In MarginNote’s handwriting mode, right-click the destination on the mind map and choose **粘贴**. Each pen stroke keeps its color, pressure samples, and recorded tilt.

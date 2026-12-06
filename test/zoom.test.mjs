@@ -66,6 +66,35 @@ test('PDF panning respects native content insets and zoomed scroll extents', () 
   });
 });
 
+test('facing pages zoom their own clipped paper around the pointer and pan the magnified page', () => {
+  const {world, scroll: inner, views} = reader('doc', 1.25);
+  const image = views.active.canvas, input = world.INK_UI.inputView;
+  const outer = {zoomScale:1, minimumZoomScale:1, maximumZoomScale:1, contentOffset:{x:0, y:0},
+    bounds:{width:620, height:600}, contentSize:{width:1240, height:600},
+    setContentOffsetAnimated(p) { this.contentOffset = p; }};
+  const projected = input.convertRectToView;
+  input.convertRectToView = (r, dest) => dest === outer ? r : projected(r, dest);
+  const ctx = views.active = {kind:'doc', paged:true, scroll:outer, canvas:{convertRectToView:r => r}};
+  const row = {x:0, y:0, w:600, h:600, clip:{x:300, y:0, width:300, height:600}, entry:{scroll:inner, image}};
+  world.inkDocPlaces = () => ({right:row});
+  assert.equal(world.inkViewInfo(views).paged, true);
+  const anchor = world.inkToCanvas(world.inkSurfView({kind:'doc', scroll:inner, canvas:image}), 306, 440);
+  const z = inner.zoomScale;
+  world.inkApplyView(views, {s:1.4, cx:306, cy:440, dx:8, dy:-5, hx:24, hy:440});
+  assert.equal(inner.zoomScale, z, 'a pinch starting across the gutter ignores the protruding image');
+  world.inkApplyView(views, {s:1.4, cx:306, cy:440, dx:8, dy:-5, hx:306, hy:440});
+  assert.equal(inner.zoomScale, z * 1.4);
+  const result = image.convertRectToView({x:anchor[0], y:anchor[1], width:1, height:1}, input);
+  assert.ok(Math.abs(result.x - 314) < 1e-8 && Math.abs(result.y - 435) < 1e-8);
+  const oldY = inner.contentOffset.y;
+  world.inkApplyView(views, {s:1, dx:0, dy:20, cx:306, cy:440});
+  assert.equal(inner.contentOffset.y, oldY - 16);
+  assert.deepEqual(outer.contentOffset, {x:0, y:0});
+  inner.contentSize.width = inner.bounds.width;
+  world.inkApplyView(views, {s:1, dx:-100, dy:0, cx:306, cy:440});
+  assert.equal(ctx.scroll.contentOffset.x, 100, 'a horizontal swipe on fitted paper moves the pager');
+});
+
 test('a native scale change after a gesture is confirmed once to its drawing page', () => {
   const {world, scroll, views} = reader();
   views.active.host = { frame: { x: 0, y: 0, width: 992, height: 1012 } };

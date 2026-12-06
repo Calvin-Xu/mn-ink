@@ -21,11 +21,12 @@ function fixture() {
     INK_SEL: null, INK_HIDDEN: null, INK_MN_NATIVE: null,
     INK_PAGE_HTML: '/*@@INK_PAGE_ID@@*/ null',
     inkLoadPrefs: () => ({ surface: 'map' }), inkSavePrefs: () => {}, inkCanTakeOverMNPen: () => false,
+    inkPDFGesturePage: () => ({key:'page:pdf-A:0'}),
     inkNewId: () => 'page-' + ++id, INK_CLIP: null,
     inkHistoryState: () => ({ count: writes.length }), inkLayersInfo: () => ({}),
     inkSnapNodes: () => [], inkCardRects: () => [], inkSelectionInfo: () => ({}),
     inkApp: () => ({ appVersion: '5' }), inkMarkMNPens: () => {}, inkGuardMNPen: () => {},
-    inkCommit: () => {}, inkLog: msg => { throw new Error(msg); },
+    inkHoldNativeMapPage: () => false, inkCommit: () => {}, inkLog: msg => { throw new Error(msg); },
     Application: { sharedInstance: () => ({ osType: 2 }) },
     UIColor: { clearColor: () => null }, MNInkWebBridge: { new: () => ({}) },
     UIWebView: class {
@@ -54,6 +55,30 @@ function fixture() {
   return { host, live, events, writes, addon, doc, map, send, pane };
 }
 
+test('opening the paired Mac toolbar wakes an absent helper once and honors a closed or connected session', () => {
+  const {host, map, doc} = fixture();
+  const timers = [], requests = [];
+  host.NSTimer = {scheduledTimerWithTimeInterval: (_, repeat, callback) => {
+    assert.equal(repeat, false); timers.push(callback);
+  }};
+  host.inkApp = () => ({openURL: url => requests.push(url)});
+  host.NSURL = {URLWithString: s => s};
+  host.inkWakeTabletBridge(map);
+  assert.equal(timers.length, 0, 'unpaired builds do not open a helper');
+  map.nativeBridgeBuild = true;
+  host.inkWakeTabletBridge(map);
+  timers.pop()();
+  assert.deepEqual(requests, ['mninktabletbridge://connect']);
+  host.inkWakeTabletBridge(map);
+  doc.bridgeConnectedThisSession = true;
+  timers.pop()();
+  doc.bridgeConnectedThisSession = false;
+  host.inkWakeTabletBridge(map);
+  delete host.INK_PANES.map;
+  timers.pop()();
+  assert.equal(requests.length, 1);
+});
+
 test('alternating strokes keep the toolbar fixed and persist once to their originating PDF and map', () => {
   const { host, events, writes, doc, map, send } = fixture();
   assert.equal(doc.paired && map.paired, true);
@@ -67,6 +92,21 @@ test('alternating strokes keep the toolbar fixed and persist once to their origi
     [map.pageId, doc.pageId, map.pageId]);
   assert.ok(!events.some(e => e.code.includes('toolbarVisible(')));
   assert.ok(events.some(e => e.to === map.pageId && e.code.includes('toolbarContext({"surface":"doc"')));
+});
+
+test('both panes share a single actionable tablet input warning and reset it after permission returns', () => {
+  const {host, map, doc, send} = fixture(), notices = [];
+  map.nativeBridgeBuild = doc.nativeBridgeBuild = true;
+  host.inkHud = (_addon, message) => notices.push(message);
+  const missing = {t:'tabletListening', listening:false, permission:false};
+  send(map, 1, missing);
+  send(doc, 1, missing);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /Enable Input Monitoring/);
+  send(doc, 2, {t:'tabletListening', listening:true, permission:true});
+  send(map, 2, {t:'tabletListening', listening:false, permission:true});
+  assert.equal(notices.length, 2);
+  assert.match(notices[1], /Reopen MN Ink Tablet Bridge/);
 });
 
 test('a held map dot is committed before the next PDF stroke and stale timers cannot duplicate it', () => {
@@ -208,6 +248,17 @@ test('a left-side lasso selection can be recolored from the fixed toolbar', () =
   assert.deepEqual(colors, [['doc', 'pdf-stroke', '#112233']]);
 });
 
+test('shared toolbar history follows the last pen contact and rejects a stale target', () => {
+  const {host, map, doc, send} = fixture(), handled = [];
+  host.inkUndoRedo = (_addon, redo) => handled.push([host.INK_UI.surface, redo]);
+  send(doc, 1, {t:'paneContact'});
+  send(map, 1, {t:'undo', surface:'doc'});
+  send(map, 2, {t:'paneContact'});
+  send(map, 3, {t:'redo', surface:'doc'});
+  send(map, 4, {t:'redo', surface:'map'});
+  assert.deepEqual(handled, [['doc', false], ['map', true]]);
+});
+
 test('switching to MarginNote’s pen from the fixed toolbar uses the last drawing pane after drain', () => {
   const { host, doc, map, send } = fixture();
   let nativePage = null;
@@ -216,4 +267,36 @@ test('switching to MarginNote’s pen from the fixed toolbar uses the last drawi
   send(map, 1, { t: 'mnPen' });
   send(doc, 2, { t: 'drained' });
   assert.equal(nativePage, doc);
+});
+
+test('temporary map canvas replacement keeps the original paired page and toolbar for pending ink', () => {
+  const { host, addon, live, doc, map } = fixture();
+  const original = live.map;
+  host.inkHoldNativeMapPage = page => page === map;
+  delete live.map; // The notebook still owns the host, but its children are changing.
+  host.inkLayoutOverlay(addon);
+  assert.equal(host.INK_PANES.map, map);
+  assert.equal(host.INK_PANES.doc, doc);
+  assert.equal(host.INK_TOOLBAR, map);
+  live.map = original;
+  host.inkLayoutOverlay(addon);
+  assert.equal(host.INK_PANES.map, map);
+});
+
+test('Done keeps both pages connected until every active native save confirms after WebKit drains', () => {
+  const {host, doc, map, send} = fixture();
+  map.nativeInFlight = {stroke:{id:'writing'}};
+  doc.nativeInFlight = {stroke:{id:'pdf-writing'}};
+  send(doc, 1, {t:'close'});
+  send(map, 1, {t:'drained'});
+  assert.ok(map.web.mounted && doc.web.mounted);
+  assert.equal(host.INK_CLOSING.nativePending, true);
+  map.nativeInFlight = null;
+  host.inkRequestClose(host.INK_CLOSING.source, false);
+  assert.equal(host.INK_CLOSING.nativePending, true);
+  assert.ok(map.web.mounted && doc.web.mounted);
+  doc.nativeInFlight = null;
+  host.inkRequestClose(host.INK_CLOSING.source, false);
+  assert.equal(host.INK_CLOSING, null);
+  assert.ok(!map.web.mounted && !doc.web.mounted);
 });
