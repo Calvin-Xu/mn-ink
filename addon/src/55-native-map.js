@@ -108,10 +108,16 @@ function inkFinishUnchangedErase(ui, job, msg) {
   var live = inkFindViews(ui.addon);
   // Newer helpers retain the drawing that produced a miss. Reuse the token
   // only if it still describes precisely the drawing on this mounted canvas.
-  if (msg && typeof msg.revision === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(msg.revision) &&
-      Number.isSafeInteger(msg.size) && msg.size > 0 && msg.size === stream.baseSize &&
+  if (msg && stream && !stream.delta && typeof msg.revision === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(msg.revision) &&
+      Number.isSafeInteger(msg.size) && msg.size > 0 &&
+      (stream.canonical ? msg.size <= ui.nativePatchCapability : msg.size === stream.baseSize) &&
       inkNativeJobMatches(ui, job, live) && job.original.containsObject(inkGetNativeDrawing(job.canvas))) {
-    ui.nativeRevision = {token:msg.revision, canvas:job.canvas, drawing:job.original, size:msg.size};
+    var bytes = stream.baseCache && stream.baseCache.bytes;
+    // A cold miss caches the helper's spatial index before the host has bytes.
+    // Only the exact same host bytes can be used as the source for a patch.
+    if (!bytes || msg.size !== inkMapDataLength(bytes) || msg.revision !== stream.baseToken) bytes = null;
+    ui.nativeRevision = {token:msg.revision, canvas:job.canvas, drawing:job.original, size:msg.size,
+      bytes:bytes, readOnlyBase:stream.canonical && !bytes};
   }
   inkFinishNativeBatch(ui, job);
 }
@@ -379,18 +385,22 @@ function inkStartNativeMerge(ui) {
   try {
     if (job.liveEraser) {
       if (job.eraseCancelled) { inkEndNativeMerge(ui, job); return; }
-      if (!job.erasePending.length) {
+      var moreCandidates = job.eraseIndices && job.eraseIndices.length;
+      if (!moreCandidates && !job.erasePending.length) {
         if (job.eraseLifted) inkEndNativeMerge(ui, job, true);
         return;
       }
       ui.nativeInFlight = job;
       // Include the last sent point to sweep the entire segment between
       // packets. After a slow transfer, one batch covers every new sample.
-      var points = job.erasePending;
-      job.erasePending = [];
-      if (job.eraseEndpoint) points.unshift(job.eraseEndpoint[0], job.eraseEndpoint[1]);
-      job.eraseEndpoint = points.slice(-2);
-      job.eraser.pts = points;
+      if (!moreCandidates) {
+        job.eraseIndices = null;
+        var points = job.erasePending;
+        job.erasePending = [];
+        if (job.eraseEndpoint) points.unshift(job.eraseEndpoint[0], job.eraseEndpoint[1]);
+        job.eraseEndpoint = points.slice(-2);
+        job.eraser.pts = points;
+      }
     }
     var live = inkFindViews(ui.addon);
     if (job.liveEraser && !inkEraserStillOnTarget(ui, job, live))
@@ -507,7 +517,37 @@ function inkEndNativeMerge(ui, job, complete) {
 // at start. Read back the setter before acknowledging a new helper revision.
 function inkApplyMergedMap(ui, job, stream) {
   var resultSize = stream.body.size;
-  var next = inkFinishMapBody(stream.body, job.liveDrawing);
+  var next, delta = null, bytes = null;
+  if (stream.canonical) {
+    var base = stream.baseCache && stream.baseCache.bytes;
+    var metadata = stream.patch || {fullSize:stream.body.size, prefix:0, suffix:0};
+    var result = inkFinishCanonicalBody(stream.body, job.liveDrawing, stream.patch ? base : null, metadata);
+    bytes = result.bytes;
+    next = result.drawing;
+    resultSize = inkMapDataLength(bytes);
+    delta = inkMakeByteHistory(base, bytes, stream.patch, result.middle);
+  } else {
+    next = inkFinishMapBody(stream.body, job.liveDrawing);
+    if (stream.delta) {
+      var edit;
+      try {
+        edit = job.eraser ? inkLocalEraseResult(job.liveDrawing, stream.candidates, next, stream.counts) :
+          inkLocalAppend(job.liveDrawing, next);
+      } catch (e) {
+        if (!e.inkLocalUnsupported || job.eraseEdit) throw e;
+        // A JSB version can expose an NSObject selector wrapper without the
+        // stroke collection needed to reconstruct the result. No setter ran.
+        ui.nativeOpaqueEdits = true;
+        job.eraseIndices = null;
+        job.retries++;
+        inkCloseMapStream(ui, job, false);
+        inkOpenMapStream(ui, job);
+        return;
+      }
+      next = edit.drawing;
+      delta = edit.delta;
+    }
+  }
   var expected = NSSet.setWithObject(next);
   if (!inkActiveNativeJob(ui, job) || job.stream !== stream) return;
   if (expected.containsObject(job.liveDrawing)) throw new Error('The merged drawing contains no change.');
@@ -549,7 +589,9 @@ function inkApplyMergedMap(ui, job, stream) {
   }
   job.nativeApplied = true;
   if (inkActiveNativeJob(ui, job)) {
-    ui.nativeRevision = { token: stream.revision, canvas: job.canvas, drawing: expected, size: resultSize };
+    ui.nativeRevision = stream.delta ? null : {token:stream.revision, canvas:job.canvas,
+      drawing:expected, size:resultSize, bytes:bytes};
+    if (stream.delta) inkUpdateStrokeIndex(ui, current, next, delta);
     inkCloseMapStream(ui, job, true);
   }
   try {
@@ -558,8 +600,8 @@ function inkApplyMergedMap(ui, job, stream) {
       inkWriteNativeBackup(ui.topicId, job.stroke, null);
     }
     inkAdvanceNativeErasers(ui, job, current, expected);
-    if (job.liveEraser) inkRememberLiveErase(job, current, next, stream.baseSize, resultSize);
-    else inkRememberNativeEdit(ui, job, current, next, stream.baseSize, resultSize, fresh);
+    if (job.liveEraser) inkRememberLiveErase(job, current, next, stream.baseSize, resultSize, delta, ui);
+    else inkRememberNativeEdit(ui, job, current, next, stream.baseSize, resultSize, fresh, delta);
     ui.nativeSaveError = null;
   } finally {
     job.applyingErase = false;

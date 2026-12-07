@@ -20,6 +20,7 @@ enum NativePenPreview {
         let appearance: String?
         var baseRevision: String?
         var origin: NativeHandwriting.Origin?
+        var backdrop: BackdropInput? = nil
     }
     struct Request: Decodable {
         let id: String
@@ -40,6 +41,36 @@ enum NativePenPreview {
             parameters = try? Parameters(from: decoder)
         }
     }
+    // The extension supplies this bounded neighborhood once on marker contact.
+    // Later frames refer to it by the same contact ID on the same paired socket.
+    struct BackdropInput: Decodable {
+        let region: Rect?
+        let data: Data?
+        let encoding: String?
+    }
+    struct Backdrop {
+        let id: String, drawing: PKDrawing, region: CGRect
+    }
+    static func backdrop(for request: Request, cached: inout Backdrop?) -> Backdrop? {
+        guard let p = request.parameters, p.stroke.ink == "marker", let input = p.backdrop else {
+            cached = nil
+            return nil
+        }
+        if input.region == nil && input.data == nil && input.encoding == nil {
+            return cached?.id == request.id ? cached : nil
+        }
+        cached = nil
+        guard let region = input.region, let data = input.data, (1...65536).contains(data.count),
+              (1...4096).contains(region.width), (1...4096).contains(region.height),
+              abs(region.x) <= 11_000_000, abs(region.y) <= 11_000_000,
+              input.encoding == nil || input.encoding == "pencilKit",
+              let drawing = try? NativeHandwriting.loadMap(data, raw: input.encoding == "pencilKit", expansionBudget: 512 * 1024),
+              drawing.strokes.count <= 32 else { return nil }
+        let area = CGRect(x: region.x, y: region.y, width: region.width, height: region.height)
+        cached = Backdrop(id: request.id, drawing: drawing, region: area)
+        return cached
+    }
+
     struct Reply: Encodable {
         let id: String
         let seq: UInt32
@@ -49,7 +80,7 @@ enum NativePenPreview {
     }
 
     @available(macOS 13.0, *)
-    static func render(_ request: Request, markerBase: PKDrawing? = nil) throws -> Reply {
+    static func render(_ request: Request, markerBase: PKDrawing? = nil, coverage: CGRect? = nil) throws -> Reply {
         guard let parameters = request.parameters else { throw NativeHandwriting.Failure.invalid }
         var stroke = parameters.stroke
         let rect = parameters.rect, scale = parameters.scale
@@ -75,7 +106,8 @@ enum NativePenPreview {
         appearance.performAsCurrentDrawingAppearance {
             let crop = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
             if stroke.ink == "marker", let base = markerBase, let origin = parameters.origin,
-               abs(origin.x) <= 1_000_000, abs(origin.y) <= 1_000_000, width * height <= 256 * 1024 {
+               abs(origin.x) <= 10_000_000, abs(origin.y) <= 10_000_000, width * height <= 256 * 1024,
+               coverage?.contains(crop.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -2 / scale, dy: -2 / scale)) != false {
                 raster = markerOverlay(drawing, over: base, origin: origin, crop: crop, scale: scale)
                 if raster != nil { composited = true }
             }

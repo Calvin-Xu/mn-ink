@@ -64,7 +64,7 @@ console.log(`built ${path.relative(root, out)} (${(js.length / 1024).toFixed(0)}
 if (tablet) {
   const contents = path.join(distDir, 'MN Ink Tablet Bridge.app', 'Contents');
   fs.mkdirSync(path.join(contents, 'MacOS'), { recursive: true });
-  const sources = ['TabletInput.swift', 'NativeHandwriting.swift', 'NativeMapTransfer.swift', 'NativePenPreview.swift', 'BridgeServer.swift', 'main.swift'].map(f => path.join(root, 'native', 'macos', f));
+  const sources = ['TabletInput.swift', 'NativeHandwriting.swift', 'NativeDrawingPatch.swift', 'NativeStrokeIndex.swift', 'NativeMapTransfer.swift', 'NativePenPreview.swift', 'BridgeServer.swift', 'main.swift'].map(f => path.join(root, 'native', 'macos', f));
   execFileSync('xcrun', ['swiftc', '-swift-version', '5', '-O', ...sources, '-o', path.join(contents, 'MacOS', 'MNInkTabletBridge')], { stdio: 'inherit' });
   const plist = {
     CFBundleExecutable: 'MNInkTabletBridge', CFBundleIdentifier: 'io.github.calvin-xu.mnink.tabletbridge',

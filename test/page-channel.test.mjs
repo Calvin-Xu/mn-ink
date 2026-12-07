@@ -105,6 +105,52 @@ test('live PencilKit scale belongs to the contacted page and its active handwrit
     [map.pageId,{lid:12,scale:0.5,appearance:'light'}], [map.pageId,{lid:12,scale:0}]]);
 });
 
+test('marker contact encodes only nearby native strokes and skips expensive or changed drawings', () => {
+  const {host} = fixture();
+  const drawing = {}, geometry = {origin:{x:400,y:500},scale:0.5,canvas:{}}, ui = {};
+  const near = {path:{count:10}}, subset = {};
+  let count = 2, current = drawing, uploads = 0, queries = 0;
+  host.inkEditCall = () => count;
+  host.inkEditGet = (s, key) => s[key];
+  host.inkLocalEraseCandidates = (_ui, source, query, budget) => {
+    assert.equal(budget, 1024);
+    queries++;
+    assert.equal(source, drawing);
+    assert.deepEqual(Array.from(query.pts), [400,500]);
+    return {indices:[1]};
+  };
+  host.inkEditStrokes = input => { assert.equal(input, subset); return [near]; };
+  host.inkLocalCandidateDrawing = (live, indices, pane) => {
+    assert.equal(live, drawing);
+    assert.deepEqual(Array.from(indices), [1]);
+    assert.equal(pane, ui);
+    return subset;
+  };
+  host.inkPrepareMapUpload = input => {
+    assert.equal(input, subset);
+    uploads++;
+    return {size:3,encoding:'pencilKit',chunk:()=> 'AQID'};
+  };
+  host.NSSet = {setWithObject: d => ({containsObject: other => d === other})};
+  host.inkGetNativeDrawing = () => current;
+  assert.deepEqual(JSON.parse(JSON.stringify(host.inkMarkerBackdrop(ui,drawing,geometry))),
+    {region:{x:144,y:244,width:512,height:512},encoding:'pencilKit',data:'AQID'});
+  current = {};
+  assert.equal(host.inkMarkerBackdrop(ui,drawing,geometry), null);
+  count = 100_000;
+  assert.equal(host.inkMarkerBackdrop(ui,drawing,geometry), null);
+  assert.equal(queries, 2);
+  assert.equal(uploads, 2);
+  ui.nativeStrokeIndex = {match:{containsObject: other => other === drawing}};
+  current = drawing;
+  assert.ok(host.inkMarkerBackdrop(ui,drawing,geometry), 'A warm index can serve a very large layer');
+  assert.equal(queries, 3);
+  count = 2;
+  near.path.count = 100_000;
+  assert.equal(host.inkMarkerBackdrop(ui,drawing,geometry), null);
+  assert.equal(uploads, 3);
+});
+
 test('each pane holds its native frame through save and releases it once on navigation or completion', () => {
   const {host, events, doc, map, send} = fixture(), rendered = [];
   host.inkRenderStroke = s => rendered.push(s.id);

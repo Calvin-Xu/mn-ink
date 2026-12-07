@@ -493,6 +493,38 @@ function inkReleaseNativePreview(ui, lid) {
   }
 }
 
+// An optional marker backdrop must never serialize the live layer or start a
+// large cold spatial lookup on pen-down. Encode just the strokes near this tip.
+function inkMarkerBackdrop(ui, drawing, geometry) {
+  try {
+    var index = ui.nativeStrokeIndex;
+    if (!index || !index.match.containsObject(drawing)) {
+      var value = inkEditCall(drawing, 'valueForKeyPath', 'strokes.@count');
+      if (value && typeof value === 'object') value = inkEditGet(value, 'stringValue');
+      var count = Number(value);
+      if (!Number.isSafeInteger(count) || count <= 0 || count > 512) return null;
+    }
+    var origin = geometry.origin, radius = Math.min(512, Math.max(32, 512 * geometry.scale));
+    var found = inkLocalEraseCandidates(ui, drawing, {pts:[origin.x, origin.y], radius:radius}, 1024);
+    if (!found || !found.indices.length || found.indices.length > 32) return null;
+    var subset = inkLocalCandidateDrawing(drawing, found.indices, ui);
+    var nearby = inkEditStrokes(subset), points = 0;
+    for (var i = 0; i < nearby.length; i++) {
+      var path = inkEditGet(nearby[i], 'path');
+      var n = path && (typeof path.count === 'function' ? path.count() : path.count);
+      if (n == null && path) {
+        var boxed = inkEditCall(path, 'valueForKey', 'count');
+        n = Number(typeof boxed === 'object' && boxed ? inkEditGet(boxed, 'stringValue') : boxed);
+      }
+      if (!Number.isSafeInteger(n) || n <= 0 || (points += n) > 8192) return null;
+    }
+    var upload = inkPrepareMapUpload(subset, 65536);
+    if (upload.size > 65536 || !NSSet.setWithObject(drawing).containsObject(inkGetNativeDrawing(geometry.canvas))) return null;
+    return {region:{x:origin.x-radius, y:origin.y-radius, width:radius*2, height:radius*2},
+      encoding:upload.encoding, data:upload.chunk(0)};
+  } catch (_) { return null; }
+}
+
 function inkSendNativePreviewContact(ctx, msg) {
   var reply = {lid:msg.lid, scale:0};
   try {
@@ -505,10 +537,15 @@ function inkSendNativePreviewContact(ctx, msg) {
         // A marker blends with the underlying handwriting. The helper may
         // reuse its existing drawing only when this exact canvas still owns it.
         var cache = INK_UI.nativeRevision;
-        if (msg.marker && !INK_UI.nativeInFlight && cache && cache.canvas === geometry.canvas &&
-            cache.drawing.containsObject(inkGetNativeDrawing(geometry.canvas))) {
-          reply.baseRevision = cache.token;
-          reply.origin = geometry.origin;
+        if (msg.marker && !INK_UI.nativeInFlight && !(INK_UI.nativeOrder && INK_UI.nativeOrder.length)) {
+          var drawing = inkGetNativeDrawing(geometry.canvas);
+          if (cache && cache.canvas === geometry.canvas && cache.drawing.containsObject(drawing)) {
+            reply.baseRevision = cache.token;
+            reply.origin = geometry.origin;
+          } else if (INK_UI.nativeDeltaCapability && drawing && geometry.origin) {
+            var backdrop = inkMarkerBackdrop(INK_UI, drawing, geometry);
+            if (backdrop) { reply.backdrop = backdrop; reply.origin = geometry.origin; }
+          }
         }
         var style = geometry.canvas.traitCollection && geometry.canvas.traitCollection.userInterfaceStyle;
         if (style === 1 || style === 2) reply.appearance = style === 2 ? 'dark' : 'light';
@@ -677,6 +714,8 @@ function inkHandleMsg(views, m) {
     }
     case 'nativeStrokeCapability':
       INK_UI.nativeStrokeCapability = m.enabled === true && INK_UI.macHost;
+      INK_UI.nativePatchCapability = INK_UI.nativeStrokeCapability && Number.isSafeInteger(m.canonicalLimit) && m.canonicalLimit > 0 ? m.canonicalLimit : 0;
+      INK_UI.nativeDeltaCapability = INK_UI.nativeStrokeCapability && m.nativeDelta === true;
       INK_UI.nativeEraseCapability = INK_UI.nativeStrokeCapability && m.nativeErase === true;
       if (!INK_UI.nativeEraseCapability && INK_UI.nativeEraserGesture) inkCancelNativeEraser(INK_UI);
       if (INK_UI.nativeStrokeCapability) {
@@ -690,7 +729,7 @@ function inkHandleMsg(views, m) {
           inkResumeNativeMerge(INK_UI, INK_UI.nativeStrokes[INK_UI.nativeOrder[0]]);
       }
       else {
-        INK_UI.nativeRevision = null;
+        inkForgetBridgeToken(INK_UI);
         if (INK_UI.nativeInFlight) inkFailMapStream(INK_UI, INK_UI.nativeInFlight, 'The tablet bridge disconnected.');
       }
       break;

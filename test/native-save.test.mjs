@@ -100,10 +100,12 @@ function fixture(zoom = 1, factor = 1) {
     'src/40-render.js',
     'src/50-ops.js',
     'src/54-pencilkit.js',
+    'src/54-native-edits.js',
     'src/55-native-map.js',
     'src/56-native-transfer.js',
     'src/57-map-stream.js',
     'src/58-native-eraser.js',
+    'src/58-native-byte-history.js',
     'src/58-native-history.js',
     'src/60-overlay.js',
     'src/70-life.js'
@@ -209,7 +211,7 @@ function fixture(zoom = 1, factor = 1) {
     visible,
     writes,
     stroke,
-    emit, frames, baseUploads, caches, archiveReads, timers,
+    emit, frames, baseUploads, caches, archiveReads, timers, chunks, bytes,
     reply,
     backup
   };
@@ -1524,4 +1526,95 @@ test('missing and interrupted native erases release the queue without generating
   assert.equal(f.calls.length, 2);
   assert.deepEqual(f.backup(), {});
   assert.equal(f.store.byId[failed.stroke.id], undefined);
+});
+
+test('opaque MarginNote drawings bootstrap once, apply an edit-sized patch and undo without resending the layer', () => {
+  const f = fixture();
+  f.ui.nativePatchCapability = 1024 * 1024;
+  f.ui.nativeDeltaCapability = true;
+  f.w.NSMutableData.dataWithCapacity = () => {
+    const data = f.bytes('');
+    data.length = () => data.data.length;
+    data.appendData = part => { data.data = Buffer.concat([data.data, part.data]); };
+    data.subdataWithRange = ({location, length}) => f.bytes(data.data.subarray(location, location + length));
+    return data;
+  };
+  f.w.inkDecodeLiteralChunk = chunk => f.bytes(Buffer.from(chunk, 'base64'));
+  f.w.inkCanonicalDrawingFromBytes = data => JSON.parse(data.data);
+  const arriving = (payload, literals) => {
+    const request = f.calls.at(-1), id = request.id;
+    f.emit({id, op:'result', canonical:true, revision:'r'+id, size:literals.length, ...payload});
+    if (!literals.length) return;
+    f.chunks.set('test-chunk', literals.toString('base64'));
+    f.emit({id, op:'chunk', ref:'test-chunk', index:0});
+  };
+  f.scroll.native = {marks:['iPad']};
+  f.stroke();
+  assert.equal(f.calls[0].patch, true);
+  assert.equal(f.calls[0].delta, undefined);
+  f.emit({id:f.calls[0].id, op:'needBase', index:0, rawDrawingLimit:4096});
+  const base = Buffer.from('{"marks":["iPad","first"]}');
+  arriving({}, base);
+  assert.deepEqual(f.scroll.native.marks, ['iPad','first']);
+  f.stroke();
+  const literals = Buffer.from(',"second"'), prefix = base.length - 2;
+  assert.equal(f.calls[1].baseRevision, 'r' + f.calls[0].id);
+  arriving({patch:true,baseRevision:f.calls[1].baseRevision,fullSize:base.length+literals.length,prefix,suffix:2},literals);
+  assert.deepEqual(f.scroll.native.marks, ['iPad','first','second']);
+  assert.equal(f.archiveReads.length, 1);
+  assert.equal(f.w.inkPerformNativeHistory(f.ui,false), true);
+  assert.deepEqual(f.scroll.native.marks, ['iPad','first']);
+  assert.equal(f.w.inkPerformNativeHistory(f.ui,true), true);
+  assert.deepEqual(f.scroll.native.marks, ['iPad','first','second']);
+  // A native edit arriving while a pen is down invalidates earlier revisions.
+  f.stroke();
+  f.scroll.native = {marks:['edited elsewhere']};
+  arriving({}, base);
+  assert.deepEqual(f.scroll.native.marks, ['edited elsewhere']);
+  assert.equal(f.calls.at(-1).baseRevision, undefined);
+});
+
+test('cold eraser misses can reuse the helper index before a canonical drawing has reached the host', () => {
+  const {f,ui,collect,end} = eraserFixture();
+  ui.nativePatchCapability = 1024 * 1024;
+  collect();
+  const first = f.calls[0].id;
+  f.emit({id:first,op:'needBase',index:0,rawDrawingLimit:ui.nativePatchCapability});
+  f.emit({id:first,op:'unchanged',canonical:true,size:8192,revision:'cold_index'});
+  collect({first:false,pts:[115,210]});
+  assert.equal(f.calls[1].baseRevision,'cold_index');
+  assert.equal(f.calls[1].hasCanonicalBase,false);
+  f.emit({id:f.calls[1].id,op:'unchanged',canonical:true,size:8192,revision:'cold_index'});
+  end();
+  assert.equal(f.archiveReads.length,1);
+  assert.equal(f.writes.length,0);
+});
+
+test('typed eraser sends intersecting candidates in descending batches without re-indexing a sweep', () => {
+  const {f,ui,collect,end} = eraserFixture();
+  ui.nativeDeltaCapability = true;
+  const actual = f.w.inkGetNativeDrawing;
+  f.w.inkGetNativeDrawing = canvas => Object.assign(actual(canvas), {drawingByAppendingDrawing() {}});
+  let queries = 0;
+  const pages = [];
+  f.w.inkLocalEraseCandidates = () => {
+    queries++;
+    return {indices:Array.from({length:129},(_,i)=>i)};
+  };
+  f.w.inkLocalCandidateDrawing = (_,indices) => {
+    pages.push([...indices]);
+    return {marks:indices};
+  };
+  collect();
+  for (let i=0;i<2;i++){
+    const request=f.calls[i];
+    assert.equal(request.delta,true);
+    f.emit({id:request.id,op:'needBase',index:0,rawDrawingLimit:1e6});
+    f.emit({id:request.id,op:'unchanged',delta:true});
+  }
+  end();
+  assert.equal(queries,1);
+  assert.deepEqual(pages.map(p=>[p[0],p.at(-1)]),[[1,128],[0,0]]);
+  assert.deepEqual(f.archiveReads.map(d=>d.marks.length),[128,1]);
+  assert.equal(f.writes.length,0);
 });

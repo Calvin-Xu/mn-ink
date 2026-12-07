@@ -1,6 +1,6 @@
 {
   "name": "mn-ink",
-  "version": "0.5.22",
+  "version": "0.5.23",
   "private": true,
   "description": "Pressure- and tilt-sensitive tablet handwriting for MarginNote 5 on macOS, editable with Apple Pencil in MarginNote on iPad.",
   "type": "module",

@@ -2,6 +2,11 @@
 
 For current installation and compatibility, see the [Mac tablet guide](native/macos/README.md). Versions through 0.5.1 describe the original MN Ink add-on.
 
+## v0.5.23 — 2026-12-06 · macOS tablet fork
+
+- Reuse unchanged PencilKit bytes when saving native handwriting on a dense PDF page or mind map. The bridge verifies the cached revision and indexes nearby ink for erasing. On MarginNote 5.0.3, the initial load and some edits still require a full drawing.
+- Keep Undo and Redo for pen and eraser edits using changed bytes or stroke references. The iPad continues to use stock MarginNote handwriting.
+
 ## v0.5.22 — 2026-12-06 · macOS tablet fork
 
 - Erase native handwriting as the toolbar eraser or the stylus’s rear tip moves across the PDF or mind map. A single native sweep is one Undo step, including partial and marker-only erasing.

@@ -489,3 +489,24 @@ test('a native range drag previews the track, rolls back on occlusion or handoff
   b.sample('up', 1130, null);
   assert.equal(events.length, 2);
 });
+
+test('canonical patches are tied to the negotiated byte budget and exact base revision', () => {
+  const {window:w, message, sent} = fixture();
+  const replies = [];
+  w.mnInkMapReply = r => replies.push(r);
+  message({ready:true,mapTransfer:true,nativePatch:true,canonicalLimit:8192});
+  const start = id => {
+    w.mnTabletMapTransfer({id,op:'start',size:0,patch:true,baseRevision:'verified',origin:{x:1,y:1},strokes:[{}]});
+    assert.equal(sent.at(-1).mapTransfer.patch,true);
+    return sent.at(-1).mapTransfer.id;
+  };
+  const result = {op:'result',canonical:true,patch:true,revision:'next',baseRevision:'verified',prefix:4,suffix:2,fullSize:10,size:0,copies:[[4,2,4]]};
+  const first = start('valid');
+  message({mapTransfer:{...result,id:first}});
+  assert.deepEqual(JSON.parse(JSON.stringify(replies.at(-1).copies)), [[4,2,4]]);
+  w.mnTabletMapTransfer({id:'valid',op:'finish'});
+  for (const [index,change] of [{fullSize:8193},{baseRevision:'stale'},{canonical:false}].entries()) {
+    message({mapTransfer:{...result,...change,id:start('wrong'+index)}});
+    assert.equal(replies.at(-1).op,'error');
+  }
+});

@@ -6,10 +6,21 @@ import PencilKit
 // opaque revisions cross the socket. No caller has access to a filesystem path.
 final class NativeMapTransfer {
     static let chunkSize = 192 * 1024
+    // Decoding, retaining the confirmed revision, and verifying the next one
+    // require several live representations. Scale the cold import allowance
+    // with the Mac's memory. The old compressed protocol keeps its own limit.
+    static let canonicalBudget = Int(ProcessInfo.processInfo.physicalMemory / 24)
+    private let transferLimit, canonicalLimit: Int
+
+    init(transferLimit: Int = NativeHandwriting.archiveLimit, canonicalLimit: Int = canonicalBudget) {
+        self.transferLimit = min(transferLimit, NativeHandwriting.archiveLimit)
+        self.canonicalLimit = min(canonicalLimit, Self.canonicalBudget)
+    }
 
     struct Command: Decodable {
         let id, op: String
         let index, size: Int?
+        let delta, patch, hasCanonicalBase, canonicalBase: Bool?
         let data, baseRevision, encoding: String?
         let origin: NativeHandwriting.Origin?
         let strokes: [NativeHandwriting.Stroke]?
@@ -19,6 +30,12 @@ final class NativeMapTransfer {
         let id, op: String
         var index, size, rawDrawingLimit: Int?
         var data, revision, error: String?
+        var delta: Bool?
+        var counts: [Int]?
+        var patch, canonical: Bool?
+        var baseRevision: String?
+        var prefix, suffix, fullSize: Int?
+        var copies: [[Int]]?
     }
     enum Failure: String, LocalizedError {
         case invalid = "Invalid native handwriting transfer."
@@ -33,6 +50,12 @@ final class NativeMapTransfer {
     private final class Job {
         let id: String
         let operation: Operation
+        let delta, patch: Bool
+        let baseRevision: String?
+        let hostHasBytes: Bool
+        var canonicalUpload = false
+        var output: Data?
+        var candidate: Snapshot?
         let file: FileHandle
         var size: Int
         var offset = 0, index = 0
@@ -40,9 +63,14 @@ final class NativeMapTransfer {
         var revision: String?
         var lastActivity = Date()
 
-        init(id: String, operation: Operation, size: Int) throws {
+        init(id: String, operation: Operation, size: Int, delta: Bool, patch: Bool,
+             baseRevision: String?, hostHasBytes: Bool) throws {
             self.id = id
             self.operation = operation
+            self.delta = delta
+            self.patch = patch
+            self.baseRevision = baseRevision
+            self.hostHasBytes = hostHasBytes
             self.size = size
             // Unlink immediately: termination releases even an incomplete map.
             let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("mnink-" + UUID().uuidString)
@@ -53,29 +81,39 @@ final class NativeMapTransfer {
         }
     }
     private var jobs: [UUID: Job] = [:]
-    // The last confirmed drawing can skip the next full upload. A request from
-    // another pane or a stale revision always starts from that pane's own map.
-    private typealias Snapshot = (owner: UUID, revision: String, drawing: PKDrawing, bytes: Int, stamp: Date)
-    private var candidate: Snapshot?
-    private var cache: Snapshot?
+    private struct Snapshot {
+        let revision: String, drawing: PKDrawing, bytes: Int
+        var stamp = Date()
+        var canonicalMode = false
+        var canonical: Data?
+        var index: NativeStrokeIndex?
+    }
+    private var cache: [UUID: Snapshot] = [:]
 
-    // The host supplies a revision only after comparing its current canvas
-    // with the last confirmed write. Never initiate an upload just to preview.
+    private func remember(_ snapshot: Snapshot, for peer: UUID) {
+        cache[peer] = snapshot
+        var bytes = cache.values.reduce(0) { $0 + $1.bytes }
+        // Bound total retained canonical bytes even when panes/documents change.
+        while cache.count > 4 || bytes > canonicalLimit {
+            guard let oldest = cache.filter({ $0.key != peer }).min(by: { $0.value.stamp < $1.value.stamp }) else { break }
+            cache.removeValue(forKey: oldest.key)
+            bytes -= oldest.value.bytes
+        }
+    }
+
     func markerPreviewBase(revision: String?, peer: UUID, now: Date = Date()) -> PKDrawing? {
-        guard let revision, let entry = cache, entry.owner == peer, entry.revision == revision,
+        guard let revision, let entry = cache[peer], entry.revision == revision,
               now.timeIntervalSince(entry.stamp) < 120, entry.bytes <= 2 * 1024 * 1024 else { return nil }
         return entry.drawing
     }
 
     func disconnect(_ peer: UUID) {
         jobs.removeValue(forKey: peer)
-        if candidate?.owner == peer { candidate = nil }
-        if cache?.owner == peer { cache = nil }
+        cache.removeValue(forKey: peer)
     }
     func expire(at now: Date = Date()) {
         jobs = jobs.filter { now.timeIntervalSince($0.value.lastActivity) < 120 }
-        if let entry = candidate, now.timeIntervalSince(entry.stamp) >= 120 { candidate = nil }
-        if let entry = cache, now.timeIntervalSince(entry.stamp) >= 120 { cache = nil }
+        cache = cache.filter { now.timeIntervalSince($0.value.stamp) < 120 }
     }
 
     func handle(_ request: Command, from peer: UUID) -> Reply? {
@@ -86,12 +124,16 @@ final class NativeMapTransfer {
         }
     }
 
-    private func checkSize(_ size: Int, for peer: UUID) throws {
+    private func checkSize(_ size: Int, for peer: UUID, patch: Bool) throws {
         guard size >= 0 else { throw Failure.invalid }
-        let limit = NativeHandwriting.archiveLimit
-        guard size <= limit else { throw NativeHandwriting.Failure.largeDrawing }
-        let reserved = jobs.reduce(0) { $0 + ($1.key == peer ? 0 : $1.value.size) }
-        guard reserved + size <= limit * 2 else { throw Failure.busy }
+        guard size <= (patch ? canonicalLimit : transferLimit) else { throw NativeHandwriting.Failure.largeDrawing }
+        var reserved = 0, legacyReserved = 0
+        for (owner, job) in jobs where owner != peer {
+            reserved += max(job.size, job.candidate?.bytes ?? 0)
+            if !job.patch { legacyReserved += job.size }
+        }
+        guard reserved + size <= 2 * max(transferLimit, canonicalLimit),
+              patch || legacyReserved + size <= 2 * transferLimit else { throw Failure.busy }
     }
 
     private func process(_ request: Command, from peer: UUID) throws -> Reply? {
@@ -99,7 +141,9 @@ final class NativeMapTransfer {
         if request.op == "start" {
             guard jobs[peer] == nil else { throw Failure.busy }
             guard let size = request.size else { throw Failure.invalid }
-            try checkSize(size, for: peer)
+            let delta = request.delta == true, patch = request.patch == true
+            guard !delta || (!patch && size == 0 && request.baseRevision == nil) else { throw Failure.invalid }
+            try checkSize(size, for: peer, patch: patch)
             let operation: Operation
             if let erase = request.eraser {
                 guard #available(macOS 27.0, *), request.strokes == nil, request.origin == nil else { throw Failure.invalid }
@@ -107,12 +151,16 @@ final class NativeMapTransfer {
             } else {
                 operation = .append(try NativeHandwriting.positionedStroke(request.strokes, at: request.origin))
             }
-            let job = try Job(id: id, operation: operation, size: size)
+            let job = try Job(id: id, operation: operation, size: size, delta: delta, patch: patch,
+                              baseRevision: request.baseRevision, hostHasBytes: request.hasCanonicalBase != false)
             jobs[peer] = job
-            if let entry = cache, entry.owner == peer, entry.revision == request.baseRevision {
+            if delta, case .append(let stroke) = operation {
+                return try result(job, body: NativeHandwriting.verifiedBody(stroke), peer: peer)
+            }
+            if !delta, let entry = cache[peer], entry.revision == request.baseRevision, entry.canonicalMode == patch {
                 return try merge(job, into: entry.drawing, peer: peer, cachedBase: entry)
             }
-            return Reply(id: id, op: "needBase", index: 0, rawDrawingLimit: NativeHandwriting.archiveLimit)
+            return Reply(id: id, op: "needBase", index: 0, rawDrawingLimit: patch ? canonicalLimit : transferLimit)
         }
         guard let job = jobs[peer], job.id == id else {
             if request.op == "cancel" { return nil }
@@ -121,14 +169,15 @@ final class NativeMapTransfer {
         job.lastActivity = Date()
         switch request.op {
         case "cancel":
-            if candidate?.owner == peer { candidate = nil }
             jobs.removeValue(forKey: peer)
             return nil
         case "finish":
             guard job.offset == job.size, let revision = job.revision else { throw Failure.invalid }
-            if let entry = candidate, entry.owner == peer, entry.revision == revision {
-                cache = (peer, revision, entry.drawing, entry.bytes, Date())
-                candidate = nil
+            if job.delta {
+                cache.removeValue(forKey: peer)
+            } else if var entry = job.candidate, entry.revision == revision {
+                entry.stamp = Date()
+                remember(entry, for: peer)
             }
             jobs.removeValue(forKey: peer)
             return nil
@@ -137,9 +186,25 @@ final class NativeMapTransfer {
                   job.size == 0 || job.size == size, let base64 = request.data else { throw Failure.invalid }
             guard request.encoding == nil || request.encoding == "pencilKit" else { throw Failure.invalid }
             let raw = request.encoding == "pencilKit"
-            if job.index == 0 { job.rawBase = raw }
-            guard raw == job.rawBase else { throw Failure.invalid }
-            if job.size == 0 { try checkSize(size, for: peer); job.size = size }
+            if job.index == 0 {
+                job.rawBase = raw
+                job.canonicalUpload = request.canonicalBase == true
+                if job.canonicalUpload {
+                    guard raw, job.patch, job.hostHasBytes, let revision = job.baseRevision,
+                          NativeHandwriting.validID(revision) else { throw Failure.invalid }
+                }
+            }
+            guard request.canonicalBase == nil || request.canonicalBase == job.canonicalUpload, raw == job.rawBase else { throw Failure.invalid }
+            if job.index == 0 {
+                try checkSize(size, for: peer, patch: job.patch)
+                if job.patch {
+                    var disk = statfs()
+                    guard fstatfs(job.file.fileDescriptor, &disk) == 0,
+                          UInt64(disk.f_bavail) * UInt64(disk.f_bsize) >= UInt64(size) + 16 * 1024 * 1024
+                    else { throw POSIXError(.ENOSPC) }
+                }
+                job.size = size
+            }
             let length = min(Self.chunkSize, size - job.offset)
             guard length > 0, base64.utf8.count == (length + 2) / 3 * 4,
                   let bytes = Data(base64Encoded: base64), bytes.count == length else { throw Failure.invalid }
@@ -147,13 +212,31 @@ final class NativeMapTransfer {
             job.offset += length
             job.index += 1
             if job.offset < size { return Reply(id: id, op: "needBase", index: job.index) }
-            try job.file.seek(toOffset: 0)
-            guard let archive = try job.file.readToEnd(), archive.count == size else { throw Failure.interrupted }
-            return try merge(job, into: NativeHandwriting.loadMap(archive, raw: job.rawBase), peer: peer)
+            let archive: Data
+            if job.patch {
+                // Map the sealed input spool read-only. This file is never
+                // truncated under PencilKit; patch results use separate bytes.
+                guard let ptr = mmap(nil, size, PROT_READ, MAP_PRIVATE, job.file.fileDescriptor, 0),
+                      ptr != MAP_FAILED else { throw POSIXError(.ENOMEM) }
+                archive = Data(bytesNoCopy: ptr, count: size, deallocator: .unmap)
+            } else {
+                try job.file.seek(toOffset: 0)
+                guard let data = try job.file.readToEnd(), data.count == size else { throw Failure.interrupted }
+                archive = data
+            }
+            let drawing = try NativeHandwriting.loadMap(archive, raw: job.rawBase, canonicalLimit: job.patch ? canonicalLimit : nil)
+            let supplied = job.canonicalUpload ? Snapshot(revision: job.baseRevision!, drawing: drawing, bytes: size,
+                canonicalMode: true, canonical: archive) : nil
+            return try merge(job, into: drawing, peer: peer, cachedBase: supplied)
         case "read":
             guard job.revision != nil, request.index == job.index, job.offset < job.size else { throw Failure.invalid }
             let length = min(Self.chunkSize, job.size - job.offset)
-            guard let bytes = try job.file.read(upToCount: length), bytes.count == length else { throw Failure.interrupted }
+            let bytes: Data
+            if let output = job.output { bytes = output[job.offset..<(job.offset + length)] }
+            else {
+                guard let part = try job.file.read(upToCount: length), part.count == length else { throw Failure.interrupted }
+                bytes = part
+            }
             let index = job.index
             job.offset += length
             job.index += 1
@@ -165,34 +248,93 @@ final class NativeMapTransfer {
 
     private func merge(_ job: Job, into drawing: PKDrawing, peer: UUID, cachedBase: Snapshot? = nil) throws -> Reply {
         let next: PKDrawing, body: Data
+        var index = cachedBase?.index
+        let limit = job.patch ? canonicalLimit : nil
         switch job.operation {
         case .append(let stroke):
-            (next, body) = try NativeHandwriting.append(stroke, to: drawing)
+            (next, body) = try NativeHandwriting.append(stroke, to: drawing, canonicalLimit: limit)
+            if index != nil { index?.append(next.strokes.last!) }
         case .erase(let eraser):
             guard #available(macOS 27.0, *) else { throw Failure.invalid }
-            guard let result = try NativeHandwriting.erase(eraser, from: drawing) else {
+            if job.delta {
+                guard let edit = try NativeHandwriting.eraseDelta(eraser, candidates: drawing) else {
+                    jobs.removeValue(forKey: peer)
+                    return Reply(id: job.id, op: "unchanged", size: 0, revision: UUID().uuidString, delta: true)
+                }
+                return try result(job, body: edit.body, peer: peer, counts: edit.counts)
+            }
+            if job.patch && index == nil { index = NativeStrokeIndex(drawing) }
+            var changes: [(Int, Int)] = []
+            guard let result = try NativeHandwriting.erase(eraser, from: drawing, canonicalLimit: limit,
+                candidatePositions: index?.positions(in: eraser.bounds), record: { slot, replacements in
+                    if job.patch { changes.append((slot, replacements.count)) }
+                }) else {
                 // A drag can cross a lot of blank space before hitting ink.
                 // Reuse the exact base this pane supplied for the next segment.
+                jobs.removeValue(forKey: peer)
                 let revision = cachedBase?.revision ?? UUID().uuidString
                 let bytes = cachedBase?.bytes ?? job.size
-                cache = (peer, revision, drawing, bytes, Date())
-                jobs.removeValue(forKey: peer)
-                return Reply(id: job.id, op: "unchanged", size: bytes, revision: revision)
+                remember(Snapshot(revision: revision, drawing: drawing, bytes: bytes,
+                                  canonicalMode: job.patch, canonical: cachedBase?.canonical, index: index), for: peer)
+                return Reply(id: job.id, op: "unchanged", size: bytes, revision: revision, canonical: job.patch ? true : nil)
             }
             (next, body) = result
+            if index != nil {
+                // Derive bounds from the actual reopened canonical fragments:
+                // PencilKit can recompute their integer render bounds on load.
+                var shift = 0
+                let strokes = next.strokes
+                let updates = changes.map { (slot, count) -> (Int, [CGRect]) in
+                    let at = slot + shift
+                    shift += count - 1
+                    return (slot, strokes[at..<(at + count)].map(\.renderBounds))
+                }
+                index?.replace(updates)
+            }
         }
-        try checkSize(body.count, for: peer)
-        try job.file.truncate(atOffset: 0)
-        try job.file.seek(toOffset: 0)
-        try job.file.write(contentsOf: body)
-        try job.file.seek(toOffset: 0)
+
+        try checkSize(body.count, for: peer, patch: job.patch)
+        var payload = body, diff: NativeDrawingPatch?
+        if let old = cachedBase?.canonical, job.patch && job.hostHasBytes {
+            let edits = NativeDrawingPatch.between(old, body)
+            if edits.literals.count < body.count {
+                diff = edits
+                payload = edits.literals
+            }
+        }
+        var reply = try result(job, body: payload, peer: peer)
+        if let revision = reply.revision {
+            job.candidate = Snapshot(revision: revision, drawing: next, bytes: body.count, canonicalMode: job.patch,
+                                     canonical: job.patch ? body : nil, index: index)
+        }
+        if job.patch { reply.canonical = true; reply.fullSize = body.count }
+        if let diff {
+            reply.patch = true
+            reply.baseRevision = cachedBase?.revision
+            reply.prefix = diff.prefix
+            reply.suffix = diff.suffix
+            if !diff.copies.isEmpty { reply.copies = diff.copies }
+        }
+        return reply
+    }
+
+    private func result(_ job: Job, body: Data, peer: UUID, counts: [Int]? = nil) throws -> Reply {
+        try checkSize(body.count, for: peer, patch: job.patch)
+        if job.patch {
+            job.output = body
+        } else {
+            try job.file.truncate(atOffset: 0)
+            try job.file.seek(toOffset: 0)
+            try job.file.write(contentsOf: body)
+            try job.file.seek(toOffset: 0)
+        }
         let revision = UUID().uuidString
         job.revision = revision
-        candidate = (peer, revision, next, body.count, Date())
         job.offset = 0
         job.index = 0
         job.size = body.count
         job.lastActivity = Date()
-        return Reply(id: job.id, op: "result", size: body.count, revision: job.revision)
+        return Reply(id: job.id, op: "result", size: body.count, revision: revision,
+                     delta: job.delta ? true : nil, counts: counts)
     }
 }

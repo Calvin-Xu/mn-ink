@@ -236,6 +236,25 @@ import PencilKit
             check(maxDiff <= 3 && zip(truth,ordinary).contains { abs(Int($0)-Int($1)) > 18 },
                   "Overlapping translucent marker did not reproduce native ink (delta \(maxDiff))")
         }
+        var local = params
+        local.baseRevision = nil
+        var cache: NativePenPreview.Backdrop?
+        local.backdrop = .init(region: .init(x: 32, y: 70, width: 48, height: 48),
+                               data: base.dataRepresentation(), encoding: "pencilKit")
+        let bootstrap = NativePenPreview.Request(id:"local", seq:1, parameters:local)
+        guard let tile = NativePenPreview.backdrop(for: bootstrap, cached: &cache) else { fatalError("Missing marker tile") }
+        let blended = try NativePenPreview.render(bootstrap, markerBase: tile.drawing, coverage: tile.region)
+        check(blended.composited == true && pixels(decode(blended)) == pixels(decode(composite)),
+              "Contact-local marker pixels differ from the complete native backdrop")
+        local.backdrop = .init(region:nil, data:nil, encoding:nil)
+        let follow = NativePenPreview.Request(id:"local", seq:2, parameters:local)
+        check(NativePenPreview.backdrop(for: follow, cached: &cache) != nil, "Second frame re-requested marker data")
+        let foreign = NativePenPreview.Request(id:"another-contact", seq:3, parameters:local)
+        check(NativePenPreview.backdrop(for: foreign, cached: &cache) == nil, "A different marker used stale underlay")
+        let outside = try NativePenPreview.render(follow, markerBase: tile.drawing,
+            coverage:CGRect(x:origin.x, y:origin.y, width:16, height:16))
+        check(outside.composited == nil && pixels(decode(outside)) == pixels(decode(alone)),
+              "A preview extending outside its known region included unverified marker blending")
         let dense = PKDrawing(strokes: Array(repeating: base.strokes[0], count: 17))
         let densePreview = try NativePenPreview.render(request, markerBase: dense)
         check(densePreview.composited == nil && densePreview.image != nil, "Crowded marker crop should use standalone ink")
@@ -391,6 +410,8 @@ import PencilKit
               && ready["inputMonitoringGranted"] as? Bool == false, "Failed pairing or permission status")
         check(ready["nativeHandwriting"] as? Bool == true, "Missing explicit copy capability")
         check(ready["mapTransfer"] as? Bool == true, "Missing native stroke encoder capability")
+        check(ready["nativeDelta"] as? Bool == true && ready["nativePatch"] as? Bool == true &&
+              ready["canonicalLimit"] as? Int == NativeMapTransfer.canonicalBudget, "Missing handwriting transfer capabilities")
         if #available(macOS 13.0, *) {
             check(ready["penPreview"] as? Bool == true, "Missing native preview capability")
             let previewStroke: [String: Any] = ["ink": "pencil", "color": "#112233", "opacity": 1,
@@ -759,13 +780,259 @@ import PencilKit
 
     }
 
+    @available(macOS 27.0, *)
+    static func checkEditTransfers(largeMap: Data) throws {
+        // Constrain the real transport so our existing dense layer exceeds its
+        // byte budget without allocating a 512 MiB test drawing on every run.
+        let limit = 8192, peer = UUID()
+        let transfers = NativeMapTransfer(transferLimit: limit)
+        let large = try NativeHandwriting.loadMap(largeMap)
+        check(largeMap.count > limit, "A full transfer would fit the test budget")
+        func command(_ fields: [String: Any]) throws -> NativeMapTransfer.Reply? {
+            let data = try JSONSerialization.data(withJSONObject: fields)
+            return transfers.handle(try JSONDecoder().decode(NativeMapTransfer.Command.self, from: data), from: peer)
+        }
+        func readEdit(_ result: NativeMapTransfer.Reply?) throws -> PKDrawing {
+            guard let result, result.op == "result", result.delta == true, let size = result.size, size <= limit else {
+                fatalError("Expected an edit-sized native response")
+            }
+            var body = Data()
+            for index in 0...((size - 1) / NativeMapTransfer.chunkSize) {
+                let reply = try command(["id": result.id, "op": "read", "index": index])
+                guard reply?.op == "chunk", let chunk = reply?.data.flatMap({ Data(base64Encoded: $0) }) else {
+                    fatalError("Missing edit chunk")
+                }
+                body.append(chunk)
+            }
+            check(body.count == size, "Edit payload truncated")
+            let finish = try command(["id": result.id, "op": "finish"])
+            check(finish == nil, "Bridge rejected the edit acknowledgement")
+            return try drawingFromBody(body)
+        }
+
+        let pen: [String: Any] = ["ink":"pen", "color":"#168434", "opacity":1,
+                                  "pts":[0,0,0.2,2,1, 50,0,0.75,5,3, 100,0,0.8,8,4], "tilt":[0,8,32,16,22,0]]
+        let add: [String: Any] = ["id":"delta-add", "op":"start", "size":0, "delta":true,
+                                  "strokes":[pen], "origin":["x":200, "y":300]]
+        let reply = try command(add)
+        let addition = try readEdit(reply)
+        check(addition.strokes.count == 1, "Append delta contains prior native ink")
+        let nib = addition.strokes[0].path[1]
+        check(abs(nib.force - 0.75) < 0.001 && nib.altitude < .pi / 2 && nib.size == CGSize(width: 5, height: 3),
+              "Delta lost pressure, nib size or tilt")
+        let point = nib.location.applying(addition.strokes[0].transform)
+        check(abs(point.x - 250) < 0.01 && abs(point.y - 300) < 0.01, "Delta misplaced the new native stroke")
+        let appended = large.appending(addition)
+        check(appended.strokes.map(\.id) == large.strokes.map(\.id) + addition.strokes.map(\.id),
+              "In-process append to an oversized drawing changed previous IDs or order")
+
+        let penStroke = addition.strokes[0]
+        let marker = PKStroke(ink: PKInk(.marker, color: .orange), path: penStroke.path, transform: penStroke.transform)
+        let candidates = PKDrawing(strokes: [penStroke, marker])
+        let candidateData = candidates.dataRepresentation()
+        func erase(_ mode: String, x: Int) throws -> NativeMapTransfer.Reply? {
+            let need = try command(["id":"delta-erase", "op":"start", "size":0, "delta":true,
+                                    "eraser":["pts":[x,290,x,310], "radius":4, "mode":mode, "markerOnly":true] as [String:Any]])
+            check(need?.op == "needBase" && need?.rawDrawingLimit == limit, "Did not negotiate candidate upload")
+            return try command(["id":"delta-erase", "op":"base", "index":0, "size":candidateData.count,
+                                "data":candidateData.base64EncodedString(), "encoding":"pencilKit"])
+        }
+        let whole = try erase("whole", x: 250)
+        let deleted = try readEdit(whole)
+        check(whole?.counts == [-1, 0] && deleted.strokes.isEmpty, "Whole eraser returned untouched or deleted strokes")
+        let partial = try erase("partial", x: 250)
+        let fragments = try readEdit(partial).strokes
+        check(!fragments.isEmpty && partial?.counts == [-1, fragments.count] &&
+              fragments.allSatisfy { $0.ink.inkType == .marker }, "Partial fragments were assigned to the wrong candidate")
+        let miss = try erase("whole", x: 900)
+        check(miss?.op == "unchanged" && miss?.delta == true && miss?.size == 0, "Eraser miss requested a native write")
+        for revision in [reply?.revision, partial?.revision, miss?.revision] {
+            check(revision != nil && transfers.markerPreviewBase(revision: revision, peer: peer) == nil,
+                  "Edit-sized payload was exposed as a full drawing revision")
+        }
+        var legacy = add
+        legacy["id"] = "legacy"
+        legacy.removeValue(forKey: "delta")
+        legacy["size"] = largeMap.count
+        let rejected = try command(legacy)
+        check(rejected?.op == "error", "Legacy path accepted a full layer beyond the test byte budget")
+        print("PASS: edit-sized append and sparse whole/partial erase with a dense native layer larger than the transfer budget")
+    }
+
+    static func checkDrawingPatches() {
+        var seed: UInt32 = 19
+        let original = Data((0..<131_072).map { _ -> UInt8 in
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return UInt8(truncatingIfNeeded: seed >> 18)
+        })
+        func verify(_ new: Data) -> NativeDrawingPatch {
+            let patch = NativeDrawingPatch.between(original, new)
+            var data = Data(original.prefix(patch.prefix)), i = 0
+            for (position, from, length) in patch.copies.map({ ($0[0],$0[1],$0[2]) }) {
+                let gap = position - data.count
+                data.append(patch.literals[i..<i+gap]); i += gap
+                data.append(original[from..<(from+length)])
+            }
+            data.append(patch.literals[i...]); data.append(original.suffix(patch.suffix))
+            check(data == new && patch.copies.count <= 256, "Drawing patch did not reproduce the exact bytes")
+            return patch
+        }
+        var changed = Data(original[0..<40]); changed.append(contentsOf:[0,1,2])
+        changed.append(original[40..<74008]); changed.append(contentsOf:[3,2,1]); changed.append(original[74012...])
+        let sparse = verify(changed)
+        check(!sparse.copies.isEmpty && sparse.literals.count == 6, "Shifted canonical sections were copied over the wire")
+        let deleted = verify(Data(original.prefix(10000)))
+        check(deleted.literals.isEmpty, "Pure suffix deletion sent unnecessary bytes")
+        _ = verify(Data()); _ = verify(Data(repeating:0,count:131072))
+        print("PASS: bounded canonical copy ranges, checked literal gaps, exact reconstruction and zero-literal deletions")
+    }
+
+    @available(macOS 27.0, *)
+    static func checkCanonicalTransfers() throws {
+        // Exercise both the actual mappable native input and keyed Foundation
+        // fallback, with a resource policy far below the size of desktop RAM.
+        let bridge = NativeMapTransfer(transferLimit:8192, canonicalLimit:64 * 1024 * 1024)
+        let map = UUID(), pdf = UUID()
+        let ink = PKInk(.pen, color:.blue)
+        let line = (0..<8).map { i in PKStrokePoint(location: CGPoint(x:i, y:i), timeOffset: Double(i)/120,
+            size:CGSize(width:3, height:2), opacity:1, force:0.7, azimuth:0.8, altitude:1.1) }
+        // Make each native path distinct. Sharing a single path would not
+        // exercise PencilKit's growing tables of path data and stroke IDs.
+        let dense = PKDrawing(strokes:(0..<50_000).map { i in
+            PKStroke(ink:ink, path:PKStrokePath(controlPoints:line, creationDate:Date()),
+                     transform:CGAffineTransform(translationX:CGFloat(i % 500)*16, y:CGFloat(i / 500)*12), randomSeed:UInt32(i))
+        })
+        let pen: [String:Any] = ["ink":"pencil","color":"#177b33","opacity":1,
+            "pts":[0,0,0.2,2,1, 8,3,0.78,7,2], "tilt":[8,4,36,42]]
+        func cmd(_ peer: UUID, _ fields:[String:Any]) throws -> NativeMapTransfer.Reply? {
+            let data = try JSONSerialization.data(withJSONObject:fields)
+            return bridge.handle(try JSONDecoder().decode(NativeMapTransfer.Command.self, from:data), from:peer)
+        }
+        func start(_ peer: UUID, _ id:String, revision:String? = nil, erase:Bool = false) throws -> NativeMapTransfer.Reply {
+            var fields:[String:Any] = ["id":id, "op":"start", "patch":true, "size":0]
+            if let revision { fields["baseRevision"] = revision }
+            if erase { fields["eraser"] = ["pts":[9001,-5,9001,15], "radius":2, "mode":"partial"] as [String:Any] }
+            else { fields["strokes"] = [pen]; fields["origin"] = ["x":9000,"y":0] }
+            return try cmd(peer, fields)!
+        }
+        func base(_ peer:UUID, _ id:String, _ bytes:Data, raw:Bool, exact:Bool = false) throws -> NativeMapTransfer.Reply {
+            var answer:NativeMapTransfer.Reply?
+            for (index, offset) in stride(from:0, to:bytes.count, by:NativeMapTransfer.chunkSize).enumerated() {
+                let end = min(offset + NativeMapTransfer.chunkSize, bytes.count)
+                var fields:[String:Any] = ["id":id, "op":"base", "index":index, "size":bytes.count,
+                                           "data":bytes[offset..<end].base64EncodedString()]
+                if raw { fields["encoding"] = "pencilKit" }
+                if exact && index == 0 { fields["canonicalBase"] = true }
+                answer = try cmd(peer, fields)
+                if end < bytes.count { check(answer?.op == "needBase", "Canonical upload stopped mid-drawing") }
+            }
+            return answer!
+        }
+        func body(_ peer:UUID, _ answer:NativeMapTransfer.Reply, previous:Data? = nil) throws -> Data {
+            guard answer.op == "result", answer.canonical == true, let size = answer.size, let full = answer.fullSize else {
+                fatalError("Invalid canonical response: " + (answer.error ?? answer.op))
+            }
+            var payload = Data()
+            for (index, _) in stride(from:0, to:size, by:NativeMapTransfer.chunkSize).enumerated() {
+                let chunk = try cmd(peer, ["id":answer.id, "op":"read", "index":index])!
+                check(chunk.op == "chunk", "Missing canonical bytes")
+                payload.append(Data(base64Encoded:chunk.data!)!)
+            }
+            check(payload.count == size, "Literal byte count mismatch")
+            if answer.patch != true { check(size == full, "Truncated canonical baseline"); return payload }
+            let old = previous!, prefix = answer.prefix!, suffix = answer.suffix!
+            var rebuilt = Data(old.prefix(prefix)), cursor = 0
+            for run in answer.copies ?? [] {
+                let gap = run[0] - rebuilt.count
+                rebuilt.append(payload[cursor..<(cursor+gap)])
+                cursor += gap
+                rebuilt.append(old[run[1]..<(run[1]+run[2])])
+            }
+            rebuilt.append(payload[cursor...]); rebuilt.append(old.suffix(suffix))
+            check(rebuilt.count == full, "Canonical patch did not describe the advertised drawing")
+            return rebuilt
+        }
+        let cold = try start(map,"cold")
+        check(cold.op == "needBase", "Cold canonical edit reused an unrelated snapshot")
+        let first = try base(map,"cold", NSKeyedArchiver.archivedData(withRootObject: dense as PKDrawingReference, requiringSecureCoding:true), raw:false)
+        let initial = try body(map, first), firstIDs = try PKDrawing(data:initial).strokes.map(\.id)
+        check(first.patch == nil && firstIDs.count == 50_001 && Array(firstIDs.dropLast()) == dense.strokes.map(\.id),
+              "Cold native import lost previous handwriting")
+        _ = try cmd(map, ["id":"cold", "op":"finish"])
+        let pdfCold = try start(pdf,"pdf",revision:first.revision)
+        check(pdfCold.op == "needBase", "Leaked map bytes to another pane")
+        let sibling = try base(pdf,"pdf",PKDrawing().dataRepresentation(),raw:true)
+        _ = try body(pdf,sibling)
+        _ = try cmd(pdf,["id":"pdf", "op":"finish"])
+
+        let beganAppend = Date()
+        let append = try start(map,"append",revision:first.revision)
+        let appendMS = Int(Date().timeIntervalSince(beganAppend)*1000)
+        let second = try body(map,append,previous:initial), secondDrawing = try PKDrawing(data:second)
+        check((append.patch != true || append.baseRevision == first.revision) &&
+              secondDrawing.strokes.dropLast().map(\.id) == firstIDs, "Warm native append moved an existing stroke")
+        _ = try cmd(map,["id":"append", "op":"finish"])
+        let beganErase = Date()
+        let erasure = try start(map,"erase",revision:append.revision,erase:true)
+        let eraseMS = Int(Date().timeIntervalSince(beganErase)*1000)
+        let edited = try body(map,erasure,previous:second), editedDrawing = try PKDrawing(data:edited)
+        check(editedDrawing != secondDrawing && editedDrawing.strokes.prefix(50_000).map(\.id) == dense.strokes.map(\.id),
+              "Sparse erase changed unrelated handwriting")
+        _ = try cmd(map,["id":"erase", "op":"cancel"])
+        let discarded = try start(map,"discarded",revision:erasure.revision)
+        check(discarded.op == "needBase", "Cancelled native write became the patch baseline")
+        _ = try cmd(map,["id":"discarded", "op":"cancel"])
+        let retry = try start(map,"retry",revision:append.revision,erase:true)
+        _ = try body(map,retry,previous:second)
+        _ = try cmd(map,["id":"retry", "op":"finish"])
+        let retained = try start(pdf,"retained",revision:sibling.revision)
+        check(retained.op == "result", "Switching panes invalidated the PDF cache")
+        _ = try cmd(pdf,["id":"retained","op":"cancel"])
+        let historyPeer = UUID()
+        let historyCold = try start(historyPeer,"undo-reentry",revision:"history-token")
+        check(historyCold.op == "needBase", "Unknown history revision did not request its own bytes")
+        let historical = try base(historyPeer,"undo-reentry",initial,raw:true,exact:true)
+        check(historical.patch != true || historical.baseRevision == "history-token", "Patched against an unverified history revision")
+        let historicalBytes = try body(historyPeer,historical,previous:initial)
+        let historicalIDs = try PKDrawing(data:historicalBytes).strokes.dropLast().map(\.id)
+        check(historicalIDs == firstIDs, "Re-entering a history revision lost prior ink")
+        _ = try cmd(historyPeer,["id":"undo-reentry","op":"finish"])
+        let fresh = UUID()
+        func noHit(_ id:String, revision:String? = nil) throws -> NativeMapTransfer.Reply {
+            var fields:[String:Any] = ["id":id, "op":"start", "size":0, "patch":true, "hasCanonicalBase":false,
+                                       "eraser":["pts":[-10000,-10000], "radius":2] as [String:Any]]
+            if let revision { fields["baseRevision"] = revision }
+            return try cmd(fresh,fields)!
+        }
+        let need = try noHit("blank")
+        check(need.op == "needBase", "Cold blank drag skipped its first base")
+        let blank = try base(fresh,"blank",initial,raw:true)
+        check(blank.op == "unchanged" && blank.canonical == true && blank.revision != nil, "No-hit sweep dropped its native index")
+        let blankAgain = try noHit("blank-again",revision:blank.revision)
+        check(blankAgain.op == "unchanged" && blankAgain.revision == blank.revision,
+              "Pure blank sweep requested repeated full uploads")
+        let real = try cmd(fresh,["id":"real-edit","op":"start","patch":true,"size":0,"baseRevision":blank.revision!,
+            "hasCanonicalBase":false, "strokes":[pen], "origin":["x":9000,"y":0]])!
+        check(real.op == "result" && real.patch != true && real.canonical == true,
+              "Patch referenced canonical bytes the host did not have")
+        _ = try cmd(fresh,["id":"real-edit","op":"cancel"])
+        print("PASS: 50,000 native strokes, full canonical bytes " + String(second.count) + ", append literal bytes " +
+              String(append.size!) + " in " + String(appendMS) + " ms, partial erase literal bytes " +
+              String(erasure.size!) + " in " + String(eraseMS) + " ms; includes PencilKit encode/decode, indexing and verification")
+    }
+
     static func main() throws {
         checkInput()
         checkContactPositions()
         if #available(macOS 13.0, *) { try checkPreview() }
         if #available(macOS 14.0, *) { try checkMixedNativeEdits() }
         let token = UUID().uuidString
+        checkDrawingPatches()
         let largeMap = try largeMapArchive()
+        if #available(macOS 27.0, *) {
+            try checkEditTransfers(largeMap: largeMap)
+            try checkCanonicalTransfers()
+        }
         let server = try BridgeServer(port: 0, token: token)
         let timeout = DispatchWorkItem { fatalError("Native checks timed out") }
         DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timeout)

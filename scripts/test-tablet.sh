@@ -11,7 +11,7 @@ for suite in NativeChecks WebKitStrokeTest; do
   plutil -insert CFBundleIdentifier -string "io.github.mnink.tests.$suite" "$app/Info.plist"
   plutil -insert CFBundleExecutable -string "$suite" "$app/Info.plist"
   plutil -insert CFBundlePackageType -string APPL "$app/Info.plist"
-  xcrun swiftc -swift-version 5 -O native/macos/TabletInput.swift native/macos/NativeHandwriting.swift native/macos/NativeMapTransfer.swift native/macos/NativePenPreview.swift native/macos/BridgeServer.swift \
+  xcrun swiftc -swift-version 5 -O native/macos/TabletInput.swift native/macos/NativeHandwriting.swift native/macos/NativeDrawingPatch.swift native/macos/NativeStrokeIndex.swift native/macos/NativeMapTransfer.swift native/macos/NativePenPreview.swift native/macos/BridgeServer.swift \
     "native/macos/tests/$suite.swift" -o "$app/MacOS/$suite"
   "$app/MacOS/$suite"
 done

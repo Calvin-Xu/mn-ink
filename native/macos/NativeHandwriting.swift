@@ -178,7 +178,7 @@ enum NativeHandwriting {
 
     // Older ink commonly arrives in a gzip member. Bound its actual expansion
     // before passing a peer-provided snapshot to PencilKit and reject trailing members.
-    private static func checkCompressedBody(_ body: Data) throws {
+    private static func checkCompressedBody(_ body: Data, limit: UInt) throws {
         var stream = z_stream()
         guard inflateInit2_(&stream, 15 + 16, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
             throw Failure.invalidDrawing
@@ -186,15 +186,20 @@ enum NativeHandwriting {
         defer { inflateEnd(&stream) }
         var scratch = [UInt8](repeating: 0, count: 32 * 1024)
         try body.withUnsafeBytes { input in
-            stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
-            stream.avail_in = UInt32(input.count)
+            var supplied = 0
             try scratch.withUnsafeMutableBufferPointer { output in
                 while true {
+                    if stream.avail_in == 0 && supplied < input.count {
+                        let chunk = min(input.count - supplied, 1 << 30)
+                        stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress! + supplied)
+                        stream.avail_in = UInt32(chunk)
+                        supplied += chunk
+                    }
                     stream.next_out = output.baseAddress
                     stream.avail_out = UInt32(output.count)
                     let status = inflate(&stream, Z_NO_FLUSH)
-                    guard stream.total_out <= expandedLimit else { throw Failure.largeDrawing }
-                    if status == Z_STREAM_END && stream.avail_in == 0 { return }
+                    guard stream.total_out <= limit else { throw Failure.largeDrawing }
+                    if status == Z_STREAM_END && stream.avail_in == 0 && supplied == input.count { return }
                     guard status == Z_OK else { throw Failure.invalidDrawing }
                 }
             }
@@ -205,8 +210,9 @@ enum NativeHandwriting {
     // versioned drawing representation, e.g. after partially erasing a stroke.
     // Its size is bounded by the enclosing archive. Read both kinds with
     // PencilKit's throwing importer, which also checks the content version.
-    private static func decodeDrawing(_ body: Data) throws -> PKDrawing {
-        if !body.starts(with: [0x77, 0x72, 0x64, 0xf0]) { try checkCompressedBody(body) }
+    private static func decodeDrawing(_ body: Data, limit: UInt) throws -> PKDrawing {
+        guard UInt(body.count) <= limit else { throw Failure.largeDrawing }
+        if !body.starts(with: [0x77, 0x72, 0x64, 0xf0]) { try checkCompressedBody(body, limit: limit) }
         do { return try PKDrawing(data: body) }
         catch { throw Failure.invalidDrawing }
     }
@@ -215,8 +221,12 @@ enum NativeHandwriting {
     // after a native edit or relaunch. PencilKit's public data representation
     // retains those samples exactly. Its native decoder accepts the same bytes
     // in a gzip member, so large maps can still be transferred compressed.
-    private static func mapBody(_ drawing: PKDrawing) throws -> Data {
+    private static func mapBody(_ drawing: PKDrawing, canonicalLimit: Int? = nil) throws -> Data {
         let data = drawing.dataRepresentation()
+        if let limit = canonicalLimit {
+            guard data.count <= limit else { throw Failure.largeDrawing }
+            return data
+        }
         guard UInt(data.count) <= expandedLimit else { throw Failure.largeDrawing }
         if data.count <= NativeMapTransfer.chunkSize { return data }
         var stream = z_stream()
@@ -258,12 +268,12 @@ enum NativeHandwriting {
         }
     }
 
-    static func loadMap(_ archive: Data, raw: Bool = false) throws -> PKDrawing {
-        guard archive.count <= archiveLimit else { throw Failure.largeDrawing }
+    static func loadMap(_ archive: Data, raw: Bool = false, expansionBudget: UInt? = nil, canonicalLimit: Int? = nil) throws -> PKDrawing {
+        guard archive.count <= canonicalLimit ?? archiveLimit else { throw Failure.largeDrawing }
         // Both paths use PencilKit's checked importer. Only the explicitly
         // negotiated format may omit the keyed archive and its class checks.
-        if raw { return try decodeDrawing(archive) }
-        return try decodeDrawing(archiveBody(archive))
+        let limit = canonicalLimit.map(UInt.init) ?? min(expansionBudget ?? expandedLimit, expandedLimit)
+        return try decodeDrawing(raw ? archive : archiveBody(archive), limit: limit)
     }
 
     static func positionedStroke(_ strokes: [Stroke]?, at origin: Origin?) throws -> PKDrawing {
@@ -307,54 +317,96 @@ enum NativeHandwriting {
     // including any existing mask and the stroke's native transform. Use the
     // changed isolated drawing to distinguish a hit from crossing a masked gap.
     @available(macOS 27.0, *)
-    static func erase(_ eraser: EraserPath, from original: PKDrawing) throws -> (PKDrawing, Data)? {
-        var kept: [PKStroke] = [], changed = false
-        let strokes = original.strokes
-        kept.reserveCapacity(strokes.count)
-        for stroke in strokes {
-            guard (!eraser.markerOnly || stroke.ink.inkType == .marker),
-                  eraser.bounds.intersects(stroke.renderBounds) else { kept.append(stroke); continue }
-            if let mask = stroke.mask {
-                // Applying erasingPath to a multi-island mask can split it into
-                // new IDs even when the pen only crossed the already-erased gap.
-                var toStroke = stroke.transform.inverted()
-                guard let local = eraser.footprint.copy(using: &toStroke) else { kept.append(stroke); continue }
-                let clip = mask.cgPath.intersection(local, using: mask.windingRule == .evenOdd ? .evenOdd : .winding)
-                // The retained mask can extend beyond the painted brush (e.g.
-                // a rectangular lasso clip). Let PencilKit test the ink itself.
-                var unmasked = stroke
-                unmasked.mask = nil
-                let visibleBrush = PKDrawing(strokes: [unmasked])
-                var toDrawing = stroke.transform
-                let touches = clip.componentsSeparated().contains { island in
-                    guard let region = island.copy(using: &toDrawing) else { return false }
-                    return visibleBrush.erasingPath(eraser.path, mask: NSBezierPath(cgPath: region)) != visibleBrush
-                }
-                guard touches else { kept.append(stroke); continue }
+    private static func replacements(for stroke: PKStroke, under eraser: EraserPath) -> [PKStroke]? {
+        guard (!eraser.markerOnly || stroke.ink.inkType == .marker),
+              eraser.bounds.intersects(stroke.renderBounds) else { return nil }
+        if let mask = stroke.mask {
+            // Applying erasingPath to a multi-island mask can split it into
+            // new IDs even when the pen only crossed the already-erased gap.
+            var toStroke = stroke.transform.inverted()
+            guard let local = eraser.footprint.copy(using: &toStroke) else { return nil }
+            let clip = mask.cgPath.intersection(local, using: mask.windingRule == .evenOdd ? .evenOdd : .winding)
+            // The retained mask can extend beyond the painted brush (e.g.
+            // a rectangular lasso clip). Let PencilKit test the ink itself.
+            var unmasked = stroke
+            unmasked.mask = nil
+            let visibleBrush = PKDrawing(strokes: [unmasked])
+            var toDrawing = stroke.transform
+            let touches = clip.componentsSeparated().contains { island in
+                guard let region = island.copy(using: &toDrawing) else { return false }
+                return visibleBrush.erasingPath(eraser.path, mask: NSBezierPath(cgPath: region)) != visibleBrush
             }
-            let single = PKDrawing(strokes: [stroke])
-            let edited = single.erasingPath(eraser.path)
-            if edited == single { kept.append(stroke); continue }
-            changed = true
-            if eraser.partial { kept.append(contentsOf: edited.strokes) }
+            guard touches else { return nil }
         }
-        guard changed else { return nil }
-        var updated = original
-        updated.strokes = kept
-        let body = try mapBody(updated), reopened = try PKDrawing(data: body)
-        guard reopened.strokes.count == kept.count, zip(kept, reopened.strokes).allSatisfy(retainsPath) else {
-            throw Failure.invalidDrawing
-        }
-        return (updated, body)
+        let single = PKDrawing(strokes: [stroke])
+        let edited = single.erasingPath(eraser.path)
+        if edited == single { return nil }
+        return eraser.partial ? edited.strokes : []
     }
 
-    static func append(_ addition: PKDrawing, to original: PKDrawing) throws -> (PKDrawing, Data) {
+    private static func verifiedSerialization(_ drawing: PKDrawing, canonicalLimit: Int?) throws -> (PKDrawing, Data) {
+        let body = try mapBody(drawing, canonicalLimit: canonicalLimit), reopened = try PKDrawing(data: body)
+        let before = drawing.strokes, after = reopened.strokes
+        guard before.count == after.count, zip(before, after).allSatisfy(retainsPath) else {
+            throw Failure.invalidDrawing
+        }
+        return (canonicalLimit == nil ? drawing : reopened, body)
+    }
+
+    static func verifiedBody(_ drawing: PKDrawing) throws -> Data {
+        try verifiedSerialization(drawing, canonicalLimit: nil).1
+    }
+
+    @available(macOS 27.0, *)
+    static func erase(_ eraser: EraserPath, from original: PKDrawing, canonicalLimit: Int? = nil,
+                      candidatePositions: [Int]? = nil, record: ((Int, [PKStroke]) -> Void)? = nil) throws -> (PKDrawing, Data)? {
+        var kept: [PKStroke] = [], changed = false
+        let strokes = original.strokes
+        var cursor = 0
+        func visit(_ i: Int) {
+            guard let replacements = replacements(for: strokes[i], under: eraser) else { return }
+            if !changed { kept.reserveCapacity(strokes.count) }
+            changed = true
+            record?(i, replacements)
+            kept.append(contentsOf: strokes[cursor..<i])
+            kept.append(contentsOf: replacements)
+            cursor = i + 1
+        }
+        if let positions = candidatePositions { positions.forEach(visit) }
+        else { strokes.indices.forEach(visit) }
+        guard changed else { return nil }
+        kept.append(contentsOf: strokes[cursor...])
+        var updated = original
+        updated.strokes = kept
+        return try verifiedSerialization(updated, canonicalLimit: canonicalLimit)
+    }
+
+    // The extension retains all untouched strokes in MarginNote. Each changed
+    // slot consumes its ordered group of replacement strokes from the body.
+    @available(macOS 27.0, *)
+    static func eraseDelta(_ eraser: EraserPath, candidates: PKDrawing) throws -> (counts: [Int], body: Data)? {
+        let strokes = candidates.strokes
+        guard strokes.count <= 4096 else { throw Failure.large }
+        var counts: [Int] = [], fragments: [PKStroke] = []
+        for stroke in strokes {
+            guard let replacement = replacements(for: stroke, under: eraser) else {
+                counts.append(-1)
+                continue
+            }
+            counts.append(replacement.count)
+            fragments.append(contentsOf: replacement)
+        }
+        guard counts.contains(where: { $0 >= 0 }) else { return nil }
+        return (counts, try verifiedBody(PKDrawing(strokes: fragments)))
+    }
+
+    static func append(_ addition: PKDrawing, to original: PKDrawing, canonicalLimit: Int? = nil) throws -> (PKDrawing, Data) {
         let combined = original.appending(addition)
-        let body = try mapBody(combined)
+        let body = try mapBody(combined, canonicalLimit: canonicalLimit)
         let verified = try PKDrawing(data: body)
         let prior = original.strokes, after = verified.strokes
         guard after.count == prior.count + 1, let last = after.last,
               retainsPath(addition.strokes[0], last), zip(prior, after).allSatisfy(retainsPath) else { throw Failure.invalidDrawing }
-        return (combined, body)
+        return (canonicalLimit == nil ? combined : verified, body)
     }
 }

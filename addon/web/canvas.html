@@ -598,7 +598,8 @@ function penPreviewRequest(s) {
   var wire = {id:String(s.lid), seq:++previewSerial, stroke:stroke, rect:rect,
     scale:density / units, appearance:s.preview.appearance};
   if (stroke.ink === 'marker' && s.preview.origin) {
-    wire.baseRevision = s.preview.baseRevision;
+    if (s.preview.backdrop) wire.backdrop = s.preview.backdrop;
+    else wire.baseRevision = s.preview.baseRevision;
     wire.origin = s.preview.origin;
   }
   return {box:[x,y,w,h], wire:wire};
@@ -634,6 +635,7 @@ function requestPenFrame(s) {
   var accepted = window.mnTabletRequestPenPreview(frame.wire, function (data, error) {
     if (error === 'busy' && wanted()) { retry(); return; }
     if (!data || !wanted()) { finish(null); return; }
+    if (frame.wire.backdrop && frame.wire.backdrop === p.backdrop) p.backdrop = {};
     var image = new Image();
     image.onload = function () { finish(image); };
     image.onerror = function () { finish(null); };
@@ -3024,8 +3026,8 @@ function flatToPts(flat) {
   return out;
 }
 
-window.mnInkNativeStrokeCapability = function (enabled, nativeErase) {
-  send({ t: 'nativeStrokeCapability', enabled: enabled, nativeErase: nativeErase === true });
+window.mnInkNativeStrokeCapability = function (enabled, nativeErase, nativeDelta, canonicalLimit) {
+  send({ t: 'nativeStrokeCapability', enabled: enabled, nativeErase: nativeErase === true, nativeDelta: nativeDelta === true, canonicalLimit:canonicalLimit || 0 });
 };
 window.mnInkTabletListening = function (listening, permission) {
   send({t: 'tabletListening', listening: listening, permission: permission});
@@ -3034,6 +3036,17 @@ var mapChunk = null, chunkSerial = 0;
 window.mnInkMapIdle = function () { mapChunk = null; pump(); };
 window.mnInkMapReply = function (reply) {
   var message = { t: 'mapTransfer', id: reply.id, op: reply.op };
+  if (reply.delta === true) message.delta = true;
+  if (reply.canonical === true) message.canonical = true;
+  if (reply.patch === true) {
+    message.patch = true;
+    message.baseRevision = reply.baseRevision;
+    message.prefix = reply.prefix;
+    message.suffix = reply.suffix;
+    message.fullSize = reply.fullSize;
+    if (reply.copies) message.copies = reply.copies;
+  }
+  if (reply.counts) message.counts = reply.counts;
   if (reply.op === 'chunk') {
     // This page has one outstanding read. Keep the bytes out of the custom URL.
     var ref = 'chunk-' + (++chunkSerial).toString(36);
@@ -3043,7 +3056,7 @@ window.mnInkMapReply = function (reply) {
   } else if (reply.op === 'needBase') {
     message.index = reply.index;
     if (reply.rawDrawingLimit) message.rawDrawingLimit = reply.rawDrawingLimit;
-  } else if (reply.op === 'result') { message.size = reply.size; message.revision = reply.revision; }
+  } else if (reply.op === 'result' || reply.op === 'unchanged') { message.size = reply.size; message.revision = reply.revision; }
   else if (reply.op === 'error') message.error = reply.error;
   send(message);
 };
@@ -3208,8 +3221,11 @@ window.MNInk = window.ink = {
     s.preview.scale = o.scale;
     s.preview.appearance = o.appearance === 'dark' || o.appearance === 'light' ? o.appearance :
       (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-    if (s.brush === 'marker' && typeof o.baseRevision === 'string' && o.baseRevision.length &&
+    s.preview.backdrop = null;
+    if (s.brush === 'marker' && ((typeof o.baseRevision === 'string' && o.baseRevision.length) ||
+        (o.backdrop && typeof o.backdrop.data === 'string' && o.backdrop.data.length <= 87384 && o.backdrop.region)) &&
         o.origin && Number.isFinite(o.origin.x) && Number.isFinite(o.origin.y)) {
+      s.preview.backdrop = o.backdrop || null;
       s.preview.baseRevision = o.baseRevision;
       s.preview.origin = {x:o.origin.x, y:o.origin.y};
     } else {
@@ -3280,7 +3296,7 @@ resize();
 renderBar();
 send({ t: 'ready' });
 if (window.mnTabletCanTransferMap && window.mnTabletCanTransferMap())
-  window.mnInkNativeStrokeCapability(true, window.mnTabletCanEraseNative && window.mnTabletCanEraseNative());
+  window.mnInkNativeStrokeCapability(true, window.mnTabletCanEraseNative && window.mnTabletCanEraseNative(), window.mnTabletCanEditStrokes && window.mnTabletCanEditStrokes(), window.mnTabletCanonicalLimit && window.mnTabletCanonicalLimit());
 </script>
 </body>
 </html>

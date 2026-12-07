@@ -9,6 +9,7 @@ final class BridgeServer {
         var authenticated = false
         var pendingWrites = 0
         var pendingPreview = false
+        var markerBackdrop: NativePenPreview.Backdrop? // Owned by previewQueue.
         init(_ connection: NWConnection) { self.connection = connection }
     }
     private let listener: NWListener
@@ -126,6 +127,7 @@ final class BridgeServer {
             ready["ready"] = true
             ready["nativeHandwriting"] = self.writeNativeDrawing != nil
             ready["mapTransfer"] = true
+            ready["nativeDelta"] = true
             if #available(macOS 13.0, *) {
                 ready["penPreview"] = true
                 if !self.warmedPreview {
@@ -134,7 +136,10 @@ final class BridgeServer {
                 }
             }
             if #available(macOS 27.0, *) { ready["nativeErase"] = true }
-            let readyData = try! self.encoder.encode(ready) // A dictionary of Booleans always encodes.
+            var capabilities: [String: Any] = ready
+            capabilities["nativePatch"] = true
+            capabilities["canonicalLimit"] = NativeMapTransfer.canonicalBudget
+            let readyData = try! JSONSerialization.data(withJSONObject: capabilities)
             self.send(readyData, to: peer)
             self.notifyClientCount()
             self.read(from: peer)
@@ -190,7 +195,10 @@ final class BridgeServer {
             // The optional confirmed drawing is immutable on the render queue.
             let data = autoreleasepool { () -> Data? in
                 var result = reply
-                do { result = try NativePenPreview.render(request, markerBase: base) }
+                do {
+                    let local = NativePenPreview.backdrop(for: request, cached: &peer.markerBackdrop)
+                    result = try NativePenPreview.render(request, markerBase: local?.drawing ?? base, coverage: local?.region)
+                }
                 catch { result.error = error.localizedDescription }
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = .withoutEscapingSlashes
