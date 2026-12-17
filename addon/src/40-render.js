@@ -465,13 +465,19 @@ function inkMapPlaces(ctx) {
   return map;
 }
 
+// These PDFPageScrollView versions expose the same boxed index, two loaded
+// layer ivars and void loader. Unknown versions must prove each capability.
+function inkKnownPDFPageHost() {
+  return typeof inkApp === 'function' && /^5\.0\.[34]$/.test(String(inkApp().appVersion));
+}
+
 // Some JSB versions omit selector introspection on UIView wrappers. In that
 // case use only selectors verified on this exact host class and app version.
 function inkPageSupportsSelector(page, selector) {
   if (inkClassName(page) !== 'PDFPageScrollView') return false;
   if (typeof page.respondsToSelector === 'function') return !!page.respondsToSelector(selector);
   if (typeof page.methodSignatureForSelector === 'function') return !!page.methodSignatureForSelector(selector);
-  return typeof inkApp === 'function' && String(inkApp().appVersion) === '5.0.3';
+  return inkKnownPDFPageHost();
 }
 
 // PDFPageScrollView.index is the reader's segment index (including split PDF
@@ -521,7 +527,7 @@ function inkPagedWritingTarget(doc, row) {
 }
 
 // The requested target and the drawing actually loaded into a recycled
-// canvas are distinct. On 5.0.3 these two fields are KVC-readable ivars,
+// canvas are distinct. On verified releases these fields are KVC-readable ivars,
 // including on a fresh blank page. Never issue an unknown KVC key.
 function inkPagedLoadedTarget(doc, row) {
   var slot = row.entry.slot;
@@ -529,7 +535,7 @@ function inkPagedLoadedTarget(doc, row) {
     if (!inkPageSupportsSelector(slot, 'mn_writingStateSnapshot')) return null;
     var state = slot.performSelector('mn_writingStateSnapshot');
     if (!state || state.loadInFlight !== false || state.pencilCanvas !== true) return null;
-    var known = typeof inkApp === 'function' && String(inkApp().appVersion) === '5.0.3';
+    var known = inkKnownPDFPageHost();
     function read(key) {
       if (slot[key] !== undefined && typeof slot[key] !== 'function') return slot[key];
       if (!known && !inkPageSupportsSelector(slot, key)) return null;
@@ -546,7 +552,7 @@ function inkPagedLoadedTarget(doc, row) {
 // it as a UIKit action instead of passing it through an object-returning ABI.
 function inkReloadPagedTarget(doc, job) {
   if (!doc.paged || !job.docTarget || !job.docTarget.writingTarget || typeof UIControl === 'undefined' ||
-      typeof inkApp !== 'function' || String(inkApp().appVersion) !== '5.0.3') return false;
+      !inkKnownPDFPageHost()) return false;
   try {
     var row = inkNativeDocPage(doc, job.stroke), e = row.entry;
     if (!e || !e.hw || inkPagedWritingTarget(doc, row) !== job.docTarget.writingTarget ||
@@ -560,6 +566,33 @@ function inkReloadPagedTarget(doc, job) {
     action.sendActionsForControlEvents(event);
     return true;
   } catch (_) { return false; }
+}
+
+// A mounted PencilKit canvas can still belong to the preceding page/layer.
+// Look for an idle slot before the first pen-down. The writer still verifies
+// the selected target independently at contact, bind and commit.
+function inkPreflightPagedWriting(ui, doc) {
+  if (!doc || !doc.paged || doc.host !== ui.host || !ui.nativeStrokeCapability ||
+      ui.nativeOrder && ui.nativeOrder.length || ui.nativeEraserGesture || INK_CLOSING) return;
+  var places = inkDocPlaces(doc), now = Date.now(), pending = {};
+  Object.keys(places).forEach(function (key) {
+    var row = places[key], slot = row.entry && row.entry.slot;
+    if (!slot || !row.entry.hw) return;
+    var target = inkPagedWritingTarget(doc, row);
+    if (target && target === inkPagedLoadedTarget(doc, row)) return;
+    var check = ui.pageChecks && ui.pageChecks[key];
+    if (!check || check.slot !== slot || check.docTarget.writingTarget !== target)
+      check = {slot:slot, stroke:{a:key}, docTarget:{writingTarget:target}, since:now};
+    pending[key] = check;
+    if (target && !check.layerRefreshRequested && now - check.since >= 400)
+      inkReloadPagedTarget(doc, check);
+    if (!ui.layerWarning && now - check.since >= (inkKnownPDFPageHost() ? 3000 : 500)) {
+      ui.layerWarning = true;
+      inkHud(ui.addon, 'MN Ink cannot verify this PDF layer. Native saving is unavailable until it loads.', 8);
+    }
+  });
+  ui.pageChecks = pending;
+  if (!Object.keys(pending).length) ui.layerWarning = false;
 }
 
 function inkDocPlacement(f) {

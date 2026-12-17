@@ -107,6 +107,7 @@ function fixture(zoom = 1, factor = 1) {
     'src/58-native-eraser.js',
     'src/58-native-byte-history.js',
     'src/58-native-history.js',
+    'src/59-native-recovery.js',
     'src/60-overlay.js',
     'src/70-life.js'
   ]) {
@@ -1465,6 +1466,142 @@ test('a resolved native result cannot overwrite a newly focused map on the same 
   assert.equal(f.backup()[stroke.id].state, 'local');
 });
 
+// Unlike a bridge transfer, a queued pen-up can still be waiting for the
+// writing scenario to create its canvas. Drive both independent timers.
+function waitingForCanvas(kind) {
+  const f = fixture(), pdf = kind === 'doc' && addPDF(f);
+  const ui = pdf ? pdf.ui : f.ui;
+  let time = 1000, requests = 0;
+  f.w.Date = {now:() => time};
+  f.w.inkApp = () => ({appVersion:'5.0.4', documentPath:'/virtual'});
+  f.views.sc = {
+    readerController:{currentDocumentController:pdf && pdf.doc.dc},
+    notebookController:{notebookId:ui.topicId},
+    setImmersiveMode(mode) { assert.equal(mode,'write'); requests++; return true; }
+  };
+  if (pdf) delete pdf.doc.handwriting;
+  else f.map.scroll = {toString:() => '[object UIScrollView]'};
+  return {
+    ...f, page:ui, draw:pdf ? pdf.draw : f.stroke, requests:() => requests,
+    ready() { if (pdf) pdf.doc.handwriting = pdf.handwriting; else f.map.scroll = f.scroll; },
+    poll(ms) { time += ms; ui.nativeCanvasTimer.fn(); }
+  };
+}
+
+test('one 15 s readiness budget includes repeated write requests and all later pen-ups', () => {
+  for (const kind of ['doc','map']) {
+    const f = waitingForCanvas(kind), first = f.draw();
+    f.poll(5200);
+    f.poll(5200);
+    assert.ok(f.requests() >= 2);
+    const last = f.draw();
+    f.poll(4599);
+    assert.equal(f.backup()[first.id].state, 'pending');
+    f.poll(1);
+    assert.equal(f.page.nativeOrder.length, 0);
+    assert.equal(f.page.nativeCanvasTimer, null);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(Object.values(f.backup()).map(r => r.state), ['local','local']);
+    assert.deepEqual(f.store.strokes.slice(1).map(s => s.id), [first.id,last.id]);
+    // An independent later stroke gets a fresh chance to reach the canvas.
+    const next = f.draw();
+    f.ready();
+    f.poll(50);
+    f.reply(f.calls[0], {}, f.page);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.backup()[next.id], undefined);
+  }
+});
+
+test('Done keeps the first waiting canvas alive and never cuts off a confirmation in flight', () => {
+  for (const kind of ['doc','map']) {
+    const f = waitingForCanvas(kind);
+    f.draw(); f.draw();
+    f.w.inkRequestClose(f.ui, false, true);
+    const timer = f.w.INK_CLOSING.nativeTimer;
+    assert.equal(timer.delay, 2);
+    assert.equal(f.calls.length, 0);
+    f.ready();
+    f.poll(500);
+    assert.equal(f.calls.length, 1);
+    timer.fn(); // A slow but healthy native transfer can finish after the grace.
+    assert.equal(f.w.INK_PANES[kind], f.page);
+    f.reply(f.calls[0], {}, f.page);
+    f.reply(f.calls[1], {}, f.page);
+    assert.equal(f.w.INK_CLOSING, null);
+    assert.equal(f.w.INK_UI, null);
+    assert.equal(f.writes.length, 2);
+    assert.deepEqual(f.backup(), {});
+  }
+});
+
+test('Done grants one bounded wait and forced teardown cancels all later canvas and close callbacks', () => {
+  for (const forced of [false,true]) {
+    const f = waitingForCanvas('doc'), one = f.draw(), two = f.draw();
+    const poll = f.page.nativeCanvasTimer;
+    f.w.inkRequestClose(f.ui, false, true);
+    const grace = f.w.INK_CLOSING.nativeTimer;
+    f.w.inkRequestClose(f.ui, false);
+    assert.equal(grace, f.w.INK_CLOSING.nativeTimer);
+    if (forced) f.w.inkCloseOverlay();
+    else grace.fn();
+    assert.equal(f.w.INK_UI, null);
+    assert.equal(poll.cancelled, true);
+    f.ready();
+    poll.fn(); grace.fn();
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(Object.values(f.backup()).map(r => r.state), ['local','local']);
+    assert.deepEqual(f.store.strokes.slice(1).map(s => s.id), [one.id,two.id]);
+  }
+});
+
+test('Done resumes a transport retry immediately but still rejects a replaced canvas', () => {
+  for (const replaced of [true,false]) {
+    const f = fixture(), s = f.stroke();
+    f.reply(f.calls[0], {ok:false, error:'transient'});
+    const retry = f.ui.nativeRetryTimer;
+    if (replaced) f.map.scroll = {...f.scroll};
+    f.w.inkRequestClose(f.ui, false, true);
+    assert.equal(retry.cancelled, true);
+    retry.fn();
+    if (replaced) {
+      assert.equal(f.calls.length, 1);
+      assert.equal(f.backup()[s.id].state, 'local');
+    } else {
+      assert.equal(f.calls.length, 2);
+      const grace = f.w.INK_CLOSING.nativeTimer;
+      f.reply(f.calls[1]);
+      assert.equal(grace.cancelled, true);
+      assert.deepEqual(f.backup(), {});
+    }
+    assert.equal(f.writes.length, replaced ? 0 : 1);
+    assert.equal(f.w.INK_UI, null);
+  }
+});
+
+test('Done allows a first handshake to finish and limits the wait when the bridge stays offline', () => {
+  for (const connects of [false,true]) {
+    const f = fixture();
+    Object.assign(f.ui, {nativeBridgeBuild:true, nativeStrokeCapability:false});
+    const s = f.stroke(), timeout = f.ui.nativeRetryTimer;
+    f.w.inkRequestClose(f.ui, false, true);
+    const grace = f.w.INK_CLOSING.nativeTimer;
+    if (connects) {
+      f.ui.nativeStrokeCapability = true;
+      f.w.inkResumeNativeMerge(f.ui, f.ui.nativeStrokes[s.id]);
+      f.reply();
+      assert.deepEqual(f.backup(), {});
+    } else {
+      grace.fn();
+      assert.equal(f.backup()[s.id].state, 'local');
+    }
+    timeout.fn();
+    assert.equal(timeout.cancelled, true);
+    assert.equal(f.calls.length, connects ? 1 : 0);
+    assert.equal(f.w.INK_UI, null);
+  }
+});
+
 test('the host finishes a pending Close only after the final queued native stroke saves', () => {
   const f = fixture();
   f.stroke(); f.stroke();
@@ -1528,10 +1665,7 @@ test('missing and interrupted native erases release the queue without generating
   assert.equal(f.store.byId[failed.stroke.id], undefined);
 });
 
-test('opaque MarginNote drawings bootstrap once, apply an edit-sized patch and undo without resending the layer', () => {
-  const f = fixture();
-  f.ui.nativePatchCapability = 1024 * 1024;
-  f.ui.nativeDeltaCapability = true;
+function useCanonicalDrawingBytes(f) {
   f.w.NSMutableData.dataWithCapacity = () => {
     const data = f.bytes('');
     data.length = () => data.data.length;
@@ -1541,6 +1675,243 @@ test('opaque MarginNote drawings bootstrap once, apply an edit-sized patch and u
   };
   f.w.inkDecodeLiteralChunk = chunk => f.bytes(Buffer.from(chunk, 'base64'));
   f.w.inkCanonicalDrawingFromBytes = data => JSON.parse(data.data);
+}
+
+function pdfRecoveryFixture({count = 1, state = 'local', mismatchedSeed = false, unpinned = false} = {}) {
+  const f = fixture(), {w, views, store} = f;
+  const {ui, doc, handwriting} = addPDF(f);
+  useCanonicalDrawingBytes(f);
+  w.inkApp = () => ({appVersion:'5.0.4', documentPath:'/virtual'});
+  Object.assign(ui, {checkRecovery:true, ready:true, nativeBridgeBuild:true, nativeCompareCapability:true, nativePatchCapability:1e7});
+  doc.paged = doc.pagedHandwriting = true;
+  w.INK_UI = ui;
+  views.active = doc;
+  const key = 'page:' + doc.md5 + ':0';
+  const target = JSON.stringify([ui.topicId,doc.md5,0,'review',ui.topicId,doc.md5,0]);
+  const slot = {requested:target, loaded:target};
+  const entry = {slot, index:0, hw:handwriting, image:doc.canvas, zoomView:handwriting};
+  w.inkDocPlaces = () => ({[key]:{...w.inkDocPlacement(doc.canvas.bounds), entry, clip:doc.canvas.bounds}});
+  w.inkPagedWritingTarget = (_, row) => row.entry.slot.requested;
+  w.inkPagedLoadedTarget = (_, row) => row.entry.slot.loaded;
+  const strokes = [];
+  for (let i = 0; i < count; i++) {
+    const stroke = {id:'offline' + i, a:key, tool:'pen', b:'fountain', color:'#225566', w:5, k:1,
+      seed:43 + i, ps:1, linearPressure:true, tiltStrength:0.7, tilt:[0,4,37,14],
+      pts:[105+i,111,0.15,122+i,125,0.85]};
+    const [x,y] = stroke.pts;
+    const encoded = w.inkEncodeNativeStroke({...stroke, size:stroke.w, rawTilt:[0.12,4,37.01,14]}, x, y);
+    if (mismatchedSeed) encoded.seed++;
+    w.inkWriteNativeBackup(ui.topicId, stroke, state, {x, y, strokes:[encoded]}, unpinned ? undefined : target);
+    strokes.push(stroke);
+  }
+  w.inkApply({add:strokes});
+  w.inkCommit();
+  const recover = () => w.inkRecoverPDFPage(ui, views);
+  const emit = message => w.inkReceiveMapTransfer(ui, message);
+  const compared = (id, match) => emit({id, op:'compared', canonical:true, match, revision:'rev', size:10});
+  const commit = request => {
+    const body = Buffer.from(JSON.stringify({marks:['existing PDF ink', request.strokes[0]]}));
+    emit({id:request.id, op:'result', canonical:true, revision:'merged', size:body.length});
+    f.chunks.set('merged-data', body.toString('base64'));
+    emit({id:request.id, op:'chunk', ref:'merged-data', index:0});
+  };
+  return {...f, ui, doc, handwriting, target, slot, strokes, recover, emit, compared, commit};
+}
+
+test('PDF recovery compares before appending, preserves raw samples and cleans up only after native readback', () => {
+  const f = pdfRecoveryFixture(), {id} = f.strokes[0];
+  const saved = f.backup()[id];
+  assert.equal(saved.writingTarget, f.target);
+  f.recover();
+  f.recover();
+  assert.equal(f.frames.length, 1);
+  const compare = f.frames[0];
+  assert.equal(compare.op, 'compare');
+  assert.equal(compare.patch, true);
+  assert.deepEqual(compare.origin, {x:105, y:111});
+  assert.deepEqual(compare.strokes, saved.mapDrawing.strokes);
+  assert.deepEqual(f.calls, []);
+  f.compared(compare.id, 'absent');
+  const [append] = f.calls;
+  assert.equal(append.op, 'start');
+  assert.notEqual(append.id, compare.id);
+  assert.equal(append.baseRevision, 'rev');
+  assert.deepEqual(append.strokes, compare.strokes);
+  assert.deepEqual(append.origin, compare.origin);
+  assert.ok(f.store.byId[id]);
+  assert.ok(f.backup()[id]);
+  assert.equal(f.writes.length, 0);
+  f.compared(compare.id, 'absent'); // A stale reply cannot schedule a second append.
+  f.commit(append);
+  f.recover();
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.writes, [{marks:['existing PDF ink',compare.strokes[0]]}]);
+  assert.deepEqual(f.backup(), {});
+  assert.equal(f.store.byId[id], undefined);
+  assert.equal(f.visible.has(id), false);
+  assert.deepEqual(plain(f.w.inkLoadFile(f.ui.topicId)), [legacy]);
+});
+
+test('PDF recovery compares again when a concurrent iPad edit invalidates the proposed append', () => {
+  const f = pdfRecoveryFixture(), {id} = f.strokes[0];
+  f.recover();
+  const first = f.frames[0];
+  f.compared(first.id, 'absent');
+  f.handwriting.native.marks.push('iPad edit');
+  f.commit(f.calls[0]);
+  const again = f.frames.at(-1);
+  assert.equal(again.op, 'compare');
+  assert.notEqual(again.id, first.id);
+  assert.equal(again.baseRevision, undefined);
+  assert.equal(f.backup()[id].state, 'local');
+  f.compared(again.id, 'ambiguous');
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.handwriting.native.marks, ['existing PDF ink','iPad edit']);
+  assert.ok(f.store.byId[id]);
+});
+
+test('PDF recovery keeps a non-replayable receipt when fallback cleanup fails after native confirmation', () => {
+  const f = pdfRecoveryFixture(), {id} = f.strokes[0];
+  f.recover();
+  const compare = f.frames[0];
+  f.compared(compare.id, 'absent');
+  f.w.inkSaveFile = () => { throw new Error('file unavailable'); };
+  f.commit(f.calls[0]);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.backup()[id].state, 'inserting');
+  assert.equal(f.w.inkLoadFile(f.ui.topicId).at(-1).id, id);
+  assert.equal(f.ui.nativeOrder.length, 0);
+  assert.equal(f.ui.nativeInFlight, null);
+});
+
+test('PDF recovery never retries a setter with uncertain readback or a deleted local original', () => {
+  for (const reason of ['setter threw', 'deleted']) {
+    const f = pdfRecoveryFixture(), {id} = f.strokes[0];
+    f.recover();
+    f.compared(f.frames[0].id, 'absent');
+    const append = f.calls[0];
+    if (reason === 'deleted') {
+      f.w.inkApply({remove:f.strokes});
+      f.w.inkCommit();
+    } else {
+      f.handwriting.performSelectorWithObject = () => { throw new Error('uncertain'); };
+    }
+    f.commit(append);
+    f.w.inkDrainNativeStrokes(f.ui);
+    f.recover();
+    assert.equal(f.calls.length, 1, reason);
+    assert.equal(f.frames.filter(m => m.op === 'compare').length, 1, reason);
+    assert.deepEqual(f.writes, [], reason);
+    if (reason === 'deleted') {
+      assert.equal(f.store.byId[id], undefined);
+      assert.deepEqual(plain(f.w.inkLoadFile(f.ui.topicId)), [legacy]);
+    } else {
+      assert.ok(f.store.byId[id]);
+      assert.equal(f.backup()[id].state, 'inserting');
+    }
+  }
+});
+
+test('PDF recovery retires one already present copy without rewriting native ink or dropping the next record', () => {
+  const f = pdfRecoveryFixture({count:2});
+  f.recover();
+  f.recover();
+  assert.equal(f.frames.length, 1);
+  const compare = f.frames[0];
+  assert.equal(compare.op, 'compare');
+  assert.equal(compare.strokes[0].seed, f.strokes[0].seed);
+  f.compared(compare.id, 'present');
+  const remaining = f.strokes[1];
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(Object.keys(f.backup()), [remaining.id]);
+  assert.deepEqual(plain(f.w.inkLoadFile(f.ui.topicId)), [legacy, remaining]);
+});
+
+test('PDF recovery checks the whole persisted notebook page before replacing its fallback group', () => {
+  for (const changed of [false,true]) {
+    const f = pdfRecoveryFixture({count:2}), {w, store} = f;
+    const note = {
+      notebookId:store.topicId, hidden:true, comments:[{type:'TextNote', text:w.INK_HEADER_TEXT}],
+      appendTextComment(text) { this.comments.push({type:'TextNote', text}); },
+      removeCommentByIndex(i) { this.comments.splice(i,1); }
+    };
+    w.inkDb = () => ({getNoteById:() => note, setNotebookSyncDirty() {}});
+    w.UndoManager = {sharedInstance:() => ({undoGrouping(_label, _topic, fn) { fn(); }})};
+    store.file = false;
+    store.noteId = 'storage';
+    store.dirty[f.strokes[0].a] = true;
+    w.inkCommit();
+    f.recover();
+    const compare = f.frames[0];
+    assert.equal(compare.op, 'compare');
+    if (changed) {
+      // An unrelated stroke changed on another device during comparison.
+      const row = note.comments[1];
+      row.text = row.text.replace('"seed":44','"seed":45');
+      assert.equal(w.inkNoteSig(note), store.sig);
+    }
+    f.compared(compare.id, 'present');
+    assert.deepEqual(plain(w.inkParseGroups(note)).map(s => s.seed), changed ? [43,45] : [44]);
+    assert.equal(Object.keys(f.backup()).length, changed ? 2 : 1);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('PDF recovery preserves the fallback on ambiguity, a changed native revision or a layer switch mid-comparison', () => {
+  for (const reason of ['ambiguous','absent changed','present changed','layer changed']) {
+    const f = pdfRecoveryFixture(), {id} = f.strokes[0];
+    f.recover();
+    const compare = f.frames[0];
+    assert.equal(compare.op, 'compare');
+    if (reason === 'layer changed') f.slot.loaded = f.slot.requested = 'different';
+    else if (reason !== 'ambiguous') f.handwriting.native.marks.push('iPad edit');
+    f.compared(compare.id, reason === 'ambiguous' ? 'ambiguous' : reason === 'present changed' ? 'present' : 'absent');
+    assert.deepEqual(f.calls, [], reason);
+    assert.deepEqual(f.writes, [], reason);
+    assert.ok(f.store.byId[id], reason);
+    assert.ok(f.backup()[id], reason);
+  }
+});
+
+test('PDF recovery skips missing, changed or uncertain ink and unverified destinations', () => {
+  for (const reason of ['missing','edited','disk changed','inserting','seed','wrong layer','not loaded',
+    'not paged','different store','old bridge','no layer pin','selection','hidden','other page']) {
+    const f = pdfRecoveryFixture({state:reason === 'inserting' ? 'inserting' : 'local',
+      mismatchedSeed:reason === 'seed', unpinned:reason === 'no layer pin'});
+    const {id} = f.strokes[0];
+    if (reason === 'missing') {
+      f.w.inkApply({remove:f.strokes});
+      f.w.inkCommit();
+    }
+    if (reason === 'edited') f.store.byId[id].pts[0]++;
+    if (reason === 'disk changed') {
+      const path = f.w.inkFile(f.ui.topicId);
+      f.files.set(path, f.files.get(path).replace('#225566','#445577'));
+    }
+    if (reason === 'wrong layer') f.slot.requested = f.slot.loaded = 'other';
+    if (reason === 'not loaded') f.slot.loaded = null;
+    if (reason === 'not paged') f.doc.paged = false;
+    if (reason === 'different store') f.w.INK_STORE = {...f.store,topicId:'other'};
+    if (reason === 'old bridge') f.ui.nativeCompareCapability = false;
+    if (reason === 'selection') f.w.INK_SEL = {ids:[id]};
+    if (reason === 'hidden') f.store.meta.layers[0].hidden = true;
+    if (reason === 'other page') f.w.inkDocPlaces = () => ({});
+    const before = f.backup();
+    f.recover();
+    assert.deepEqual(f.frames, [], reason);
+    assert.deepEqual(f.backup(), before, reason);
+    assert.deepEqual(f.writes, [], reason);
+    if (reason === 'missing') assert.equal(f.store.byId[id], undefined);
+  }
+});
+
+test('opaque MarginNote drawings bootstrap once, apply an edit-sized patch and undo without resending the layer', () => {
+  const f = fixture();
+  f.ui.nativePatchCapability = 1024 * 1024;
+  f.ui.nativeDeltaCapability = true;
+  useCanonicalDrawingBytes(f);
   const arriving = (payload, literals) => {
     const request = f.calls.at(-1), id = request.id;
     f.emit({id, op:'result', canonical:true, revision:'r'+id, size:literals.length, ...payload});

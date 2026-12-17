@@ -27,6 +27,8 @@ Each build pair shares a private key. Keep both outputs private and reuse the sa
 
 ## When to use an MN Ink layer
 
+If a PDF save is interrupted, the Mac can retry an unchanged stroke when the original page and handwriting layer are available. Install the matching extension and bridge together. [Native save and recovery checks](native/macos/README.md#large-drawings-recovery-and-undo)
+
 Use a custom MN Ink layer for ink you want to edit with the add-on’s lasso, such as strokes you want to rotate, recolor or bind to a card. Recognized shapes also use add-on storage, even on the default layer. Use MarginNote’s own lasso for native handwriting. The ruler, grid and temporary laser pointer are available from the drawing toolbar.
 
 ## Development and credits

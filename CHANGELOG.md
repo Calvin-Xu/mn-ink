@@ -2,6 +2,12 @@
 
 For current installation and compatibility, see the [Mac tablet guide](native/macos/README.md). Versions through 0.5.1 describe the original MN Ink add-on.
 
+## v0.5.32 — 2026-12-16 · macOS tablet fork
+
+- Restore native paged PDF handwriting on MarginNote 5.0.4. Verify the loaded page and layer before writing and request a refresh only on an idle, clean page.
+- Give queued pen lifts time to finish on Done and bound the wait for an unavailable canvas. Keep failure details in the local recovery journal.
+- Recover eligible paged PDF strokes automatically when their original layer returns. Compare against native handwriting first, preserve edits and deletions, and keep uncertain saves for review. Update both the Mac bridge and the extension. The iPad needs no add-on.
+
 ## v0.5.23 — 2026-12-06 · macOS tablet fork
 
 - Reuse unchanged PencilKit bytes when saving native handwriting on a dense PDF page or mind map. The bridge verifies the cached revision and indexes nearby ink for erasing. On MarginNote 5.0.3, the initial load and some edits still require a full drawing.

@@ -138,6 +138,7 @@ final class BridgeServer {
             if #available(macOS 27.0, *) { ready["nativeErase"] = true }
             var capabilities: [String: Any] = ready
             capabilities["nativePatch"] = true
+            if #available(macOS 13.0, *) { capabilities["nativeCompare"] = true }
             capabilities["canonicalLimit"] = NativeMapTransfer.canonicalBudget
             let readyData = try! JSONSerialization.data(withJSONObject: capabilities)
             self.send(readyData, to: peer)

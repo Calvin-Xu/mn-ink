@@ -312,8 +312,9 @@ test('a segment with a live native index is validated independently of its physi
   assert.throws(() => world.inkNativeDocPage(native.doc, {a:'page:fixture:16'}), /cannot be identified/);
 });
 
-test('an unbound pen-up waits for its own page loader and requests one refresh only on a clean idle canvas', () => {
+for (const version of ['5.0.3', '5.0.4']) test(version + ' waits for its own page loader and requests one refresh only on a clean idle canvas', () => {
   const {world, left, host, discover} = pagedFixture();
+  world.inkApp = () => ({appVersion:version});
   vm.runInContext(fs.readFileSync(new URL('../addon/src/55-native-map.js', import.meta.url), 'utf8'), world);
   const doc = discover(), row = world.inkDocPlaces(doc)['page:fixture:18'];
   const pin = world.inkPagedWritingTarget(doc, row), job = jobFor(world, doc, 18, pin);
@@ -350,6 +351,43 @@ test('an unbound pen-up waits for its own page loader and requests one refresh o
   left.binding.target = {...left.target};
   tick();
   assert.deepEqual(opened, [job]); assert.equal(job.canvas, left.canvas);
+});
+
+test('5.0.4 verifies the loaded ivars and reloads an idle slot before contact, never guessing after a host update', () => {
+  const {world, left, host, discover} = pagedFixture();
+  const ui = {host, nativeStrokeCapability:true};
+  let now = 1000, loads = 0, warnings = 0, version = '5.0.4';
+  world.inkApp = () => ({appVersion:version});
+  world.INK_CLOSING = null;
+  world.Date = {now:() => now};
+  world.inkHud = () => { warnings++; };
+  world.UIControl = {new: () => ({
+    addTargetActionForControlEvents(slot, action) {
+      assert.equal(slot, left.slot);
+      assert.equal(action, 'loadBookSketch');
+    },
+    sendActionsForControlEvents() { loads++; }
+  })};
+  const tick = () => { world.inkPreflightPagedWriting(ui, discover()); now += 500; };
+  // Only the snapshot methods and loader respond as selectors on the Mac.
+  // bookSketchLoaded and mn_writingLoadedTarget are KVC-readable ivars.
+  tick(); tick();
+  assert.equal(loads, 0);
+  left.binding.target = null;
+  left.state.dirty = true;
+  tick(); tick();
+  assert.equal(loads, 0);
+  left.state.dirty = false;
+  tick(); tick();
+  assert.equal(loads, 1);
+  left.binding.target = {...left.target};
+  tick();
+  assert.equal(warnings, 0);
+  version = '5.0.99';
+  left.slot.valueForKey = () => assert.fail('unverified KVC read');
+  tick(); tick(); tick();
+  assert.equal(loads, 1);
+  assert.equal(warnings, 1);
 });
 
 test('document handwriting discovery requires one dedicated canvas and page-content owner beside its attachment', () => {

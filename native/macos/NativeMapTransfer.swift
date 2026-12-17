@@ -36,6 +36,7 @@ final class NativeMapTransfer {
         var baseRevision: String?
         var prefix, suffix, fullSize: Int?
         var copies: [[Int]]?
+        var match: NativeHandwriting.RecoveryMatch?
     }
     enum Failure: String, LocalizedError {
         case invalid = "Invalid native handwriting transfer."
@@ -46,6 +47,7 @@ final class NativeMapTransfer {
     private enum Operation {
         case append(PKDrawing)
         case erase(NativeHandwriting.EraserPath)
+        case compare(PKStroke)
     }
     private final class Job {
         let id: String
@@ -138,14 +140,21 @@ final class NativeMapTransfer {
 
     private func process(_ request: Command, from peer: UUID) throws -> Reply? {
         let id = request.id
-        if request.op == "start" {
+        if request.op == "start" || request.op == "compare" {
             guard jobs[peer] == nil else { throw Failure.busy }
             guard let size = request.size else { throw Failure.invalid }
             let delta = request.delta == true, patch = request.patch == true
             guard !delta || (!patch && size == 0 && request.baseRevision == nil) else { throw Failure.invalid }
             try checkSize(size, for: peer, patch: patch)
             let operation: Operation
-            if let erase = request.eraser {
+            if request.op == "compare" {
+                // A distinct operation makes older helpers reject a recovery
+                // query instead of treating it as an unconditional append.
+                guard #available(macOS 13.0, *), patch, !delta, size == 0, request.eraser == nil,
+                      request.strokes?.first?.seed != nil else { throw Failure.invalid }
+                let drawing = try NativeHandwriting.positionedStroke(request.strokes, at: request.origin)
+                operation = .compare(drawing.strokes[0])
+            } else if let erase = request.eraser {
                 guard #available(macOS 27.0, *), request.strokes == nil, request.origin == nil else { throw Failure.invalid }
                 operation = .erase(try NativeHandwriting.eraserPath(erase))
             } else {
@@ -251,6 +260,18 @@ final class NativeMapTransfer {
         var index = cachedBase?.index
         let limit = job.patch ? canonicalLimit : nil
         switch job.operation {
+        case .compare(let stroke):
+            guard #available(macOS 13.0, *) else { throw Failure.invalid }
+            let match = NativeHandwriting.recoveryMatch(stroke, in: drawing)
+            // The queried revision contains exactly the supplied drawing.
+            // No output drawing, candidate edit, or finish command is needed.
+            jobs.removeValue(forKey: peer)
+            var snapshot = cachedBase ?? Snapshot(revision: UUID().uuidString, drawing: drawing,
+                                                   bytes: job.size, canonicalMode: true)
+            snapshot.stamp = Date()
+            remember(snapshot, for: peer)
+            return Reply(id: job.id, op: "compared", size: snapshot.bytes, revision: snapshot.revision,
+                         canonical: true, match: match)
         case .append(let stroke):
             (next, body) = try NativeHandwriting.append(stroke, to: drawing, canonicalLimit: limit)
             if index != nil { index?.append(next.strokes.last!) }

@@ -107,6 +107,9 @@ function inkPickSurface(views, wanted) {
 
 function inkOpenOverlay(addon, wanted) {
   if (INK_UI) inkCloseOverlay();
+  // Returning to an already open study after a second window closes may
+  // leave the notebook timer stopped or still attached to the other scene.
+  if (typeof inkStartTimer === 'function') inkStartTimer(addon);
   var views = inkSync(addon);
   if (views && INK_MN_NATIVE) {
     // The paired Mac overlay writes into the already mounted native canvas.
@@ -220,7 +223,8 @@ function inkCloseOverlay() {
 // dot waiting for double-tap detection. A closed pane never receives a retry.
 function inkRequestClose(source, useMNPen, alreadyDrained) {
   if (!INK_CLOSING) {
-    INK_CLOSING = { source: source, nativePen: useMNPen, nativePage: INK_EDIT_PAGE || source };
+    INK_CLOSING = { source: source, nativePen: useMNPen, nativePage: INK_EDIT_PAGE || source,
+      nativeDeadline: Date.now() + 2000 };
     inkEachPage(function (p) {
       p.drained = !p.ready || (p === source && alreadyDrained);
       if (!p.drained) inkCall('drain');
@@ -228,13 +232,38 @@ function inkRequestClose(source, useMNPen, alreadyDrained) {
   }
   if (alreadyDrained) source.drained = true;
   if (Object.keys(INK_PANES).some(function (k) { return !INK_PANES[k].drained; })) return;
-  // WebKit can finish draining between native jobs that were already captured.
-  // Keep their page and bridge connected until the host queue has committed.
-  if (Object.keys(INK_PANES).some(function (k) { return !!INK_PANES[k].nativeInFlight; })) {
-    INK_CLOSING.nativePending = true;
+  // A stroke waiting for its first canvas, bridge handshake or retry has
+  // no transfer in flight yet. Give both queues one shared grace period.
+  // An active transfer always gets its own normal confirmation or timeout.
+  var closing = INK_CLOSING, panes = Object.keys(INK_PANES);
+  var queued = panes.some(function (k) {
+    var order = INK_PANES[k].nativeOrder;
+    return order && order.length;
+  });
+  if (queued && Date.now() < closing.nativeDeadline) {
+    closing.nativePending = true;
+    if (!closing.nativeTimer) {
+      var remaining = Math.max(1, closing.nativeDeadline - Date.now());
+      closing.nativeTimer = NSTimer.scheduledTimerWithTimeInterval(remaining / 1000, false, function () {
+        if (INK_CLOSING !== closing) return;
+        closing.nativeDeadline = 0;
+        closing.nativeTimer = null;
+        inkRequestClose(closing.source, closing.nativePen);
+      });
+      // Don't spend the grace period sleeping through a transport backoff.
+      panes.forEach(function (k) {
+        var p = INK_PANES[k], head = p && p.nativeOrder && p.nativeOrder[0];
+        if (head && INK_CLOSING === closing && !p.nativeInFlight && p.nativeStrokeCapability)
+          inkResumeNativeMerge(p, p.nativeStrokes[head]);
+      });
+    }
     return;
   }
-  var closing = INK_CLOSING;
+  if (panes.some(function (k) { return !!INK_PANES[k].nativeInFlight; })) {
+    closing.nativePending = true;
+    return;
+  }
+  if (closing.nativeTimer) closing.nativeTimer.invalidate();
   INK_CLOSING = null;
   if (closing.nativePen) {
     inkUsePage(INK_PANES[closing.nativePage.surface] || INK_TOOLBAR);
@@ -716,6 +745,7 @@ function inkHandleMsg(views, m) {
       INK_UI.nativeStrokeCapability = m.enabled === true && INK_UI.macHost;
       INK_UI.nativePatchCapability = INK_UI.nativeStrokeCapability && Number.isSafeInteger(m.canonicalLimit) && m.canonicalLimit > 0 ? m.canonicalLimit : 0;
       INK_UI.nativeDeltaCapability = INK_UI.nativeStrokeCapability && m.nativeDelta === true;
+      INK_UI.nativeCompareCapability = !!INK_UI.nativePatchCapability && m.nativeCompare === true;
       INK_UI.nativeEraseCapability = INK_UI.nativeStrokeCapability && m.nativeErase === true;
       if (!INK_UI.nativeEraseCapability && INK_UI.nativeEraserGesture) inkCancelNativeEraser(INK_UI);
       if (INK_UI.nativeStrokeCapability) {

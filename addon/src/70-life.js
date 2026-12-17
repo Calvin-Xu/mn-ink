@@ -59,6 +59,11 @@ function inkTick(addon) {
     inkPushCards(Object.assign({}, views, { active: views.map }), false);
   });
   if (INK_UI) inkGuardMNPen(addon, true, views);
+  var docPage = INK_PANES.doc;
+  if (docPage && docPage.addon === addon && INK_TICKS % 2 === 0) {
+    inkPreflightPagedWriting(docPage, views.doc);
+    if (docPage.checkRecovery) inkRecoverPDFPage(docPage, views);
+  }
 }
 
 // ---- MarginNote's own tools ---------------------------------------------------
@@ -242,18 +247,26 @@ function inkEnsureNativeSurface(ui, views, needsCanvas, key) {
     ui.docWriteRequested = 0;
     return typeof canvas.performSelector === 'function' && typeof canvas.performSelectorWithObject === 'function';
   }
-  if (!needsCanvas && inkKeepsNativeScene(views)) return false;
-  if (!INK_CLOSING && (!ui.docWriteRequested || needsCanvas && Date.now() - ui.docWriteRequested > 5000)) {
+  if (!needsCanvas && (INK_CLOSING || inkKeepsNativeScene(views))) return false;
+  if (inkWithinCanvasWait(ui) && (!ui.docWriteRequested || needsCanvas && Date.now() - ui.docWriteRequested > 5000)) {
     ui.docWriteRequested = Date.now();
     inkRequestMNWrite(views.sc);
   }
   return false;
 }
 
+// Retrying a scene switch updates docWriteRequested / INK_MAP_WRITE.started.
+// Neither refreshes the readiness deadline shared by the waiting strokes.
+function inkWithinCanvasWait(ui) {
+  var now = Date.now();
+  return (!INK_CLOSING || now < INK_CLOSING.nativeDeadline) &&
+    (!ui.nativeCanvasDeadline || now < ui.nativeCanvasDeadline);
+}
+
 function inkAwaitingNativeSurface(ui, views) {
   if (ui.surface !== 'doc') return inkAwaitingMapCanvas(ui, views);
-  if (INK_PANES.doc !== ui || !ui.docWriteRequested || !ui.nativeStrokeCapability || INK_MN_NATIVE || INK_CLOSING ||
-      Date.now() - ui.docWriteRequested > 15000) return false;
+  if (INK_PANES.doc !== ui || !ui.docWriteRequested || !ui.nativeStrokeCapability || INK_MN_NATIVE ||
+      !inkWithinCanvasWait(ui)) return false;
   var sc = views ? views.sc : inkStudy(ui.addon);
   var dc = sc && sc.readerController && sc.readerController.currentDocumentController;
   return !!(dc && sc.notebookController && String(sc.notebookController.notebookId) === ui.topicId &&
@@ -275,8 +288,8 @@ function inkEnsureNativeMap(ui, views, needsCanvas) {
     state.attempts = 0;
     return state.active;
   }
-  if (!needsCanvas && inkKeepsNativeScene(views)) return false;
-  if (INK_CLOSING || typeof views.sc.setImmersiveMode !== 'function' || parseInt(inkApp().appVersion, 10) < 5) return false;
+  if (!needsCanvas && (INK_CLOSING || inkKeepsNativeScene(views))) return false;
+  if (!inkWithinCanvasWait(ui) || typeof views.sc.setImmersiveMode !== 'function' || parseInt(inkApp().appVersion, 10) < 5) return false;
   var now = Date.now();
   if (state.requested && (!needsCanvas || now - state.started < Math.min(30000, state.attempts * 5000))) return false;
   state.requested = true;
@@ -292,7 +305,7 @@ function inkEnsureNativeMap(ui, views, needsCanvas) {
 // A pending stroke can safely wait only for the visible host it was captured
 // on. A temporarily empty view tree is common while switching scenarios.
 function inkAwaitingMapCanvas(ui, views) {
-  if (INK_PANES.map !== ui || !ui.nativeStrokeCapability || INK_MN_NATIVE || INK_CLOSING) return false;
+  if (INK_PANES.map !== ui || !ui.nativeStrokeCapability || INK_MN_NATIVE || !inkWithinCanvasWait(ui)) return false;
   var sc = views ? views.sc : inkStudy(ui.addon);
   if (!sc || typeof sc.setImmersiveMode !== 'function' || parseInt(inkApp().appVersion, 10) < 5) return false;
   if (views && views.map) return views.topicId === ui.topicId && views.map.host === ui.host;

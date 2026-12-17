@@ -414,6 +414,7 @@ import PencilKit
               ready["canonicalLimit"] as? Int == NativeMapTransfer.canonicalBudget, "Missing handwriting transfer capabilities")
         if #available(macOS 13.0, *) {
             check(ready["penPreview"] as? Bool == true, "Missing native preview capability")
+            check(ready["nativeCompare"] as? Bool == true, "Missing read-only recovery capability")
             let previewStroke: [String: Any] = ["ink": "pencil", "color": "#112233", "opacity": 1,
                                                  "pts": [13, 14, 0.5, 4, 4, 27, 18, 0.8, 7, 7], "seed": 19]
             for (seq, width) in [40, 4097, 40, 40].enumerated() {
@@ -539,6 +540,20 @@ import PencilKit
         server.writeNativeDrawing = nil
         server.mayCopyNativeDrawing = { fatalError("Pure map streaming must not require foreground clipboard access") }
         let empty = try NSKeyedArchiver.archivedData(withRootObject: PKDrawing() as PKDrawingReference, requiringSecureCoding: true)
+        if #available(macOS 13.0, *) {
+            var query = try start("recover", ##"[{"ink":"pen","seed":9,"color":"#107080","opacity":1,"pts":[0,0,0.6,1,1]}]"##)
+            query["op"] = "compare"
+            query["patch"] = true
+            try await send(query, to: paired)
+            let need = try await reply(paired, "recover")
+            check(need["op"] as? String == "needBase", "Recovery skipped the current drawing")
+            try await send(["op":"base", "id":"recover", "index":0, "size":empty.count,
+                            "data":empty.base64EncodedString()], to: paired)
+            let compared = try await reply(paired, "recover")
+            check(compared["op"] as? String == "compared" && compared["match"] as? String == "absent" &&
+                  compared["canonical"] as? Bool == true && compared["revision"] is String && compared["data"] == nil,
+                  "Missing read-only recovery response on the paired socket")
+        }
         // MarginNote's keyed archiver can round this original 91.1-point nib
         // down to 91.0 before the helper even sees it. Exercise a cache miss.
         let pressurePen = NativeHandwriting.Stroke(ink: "pen", color: "#077f8e", opacity: 1,
@@ -859,6 +874,68 @@ import PencilKit
         print("PASS: edit-sized append and sparse whole/partial erase with a dense native layer larger than the transfer budget")
     }
 
+    @available(macOS 27.0, *)
+    static func checkRecoveryComparison() throws {
+        let helper = NativeMapTransfer(), peer = UUID()
+        let ink: [String: Any] = ["ink": "pen", "color": "#1f4fd1", "opacity": 0.827, "seed": 0,
+            "pts": [0,0,0.14,1.23,0.5, 15,1,0.87,6.4,3.11, 30,0,0.35,4,1], "tilt": [0,4,36,40,23,11]]
+        let query: [String: Any] = ["op":"compare", "id":"inspect", "size":0, "patch":true, "strokes":[ink],
+            "origin":["x":625120.1234, "y":626000.8888]]
+        func decode(_ fields: [String: Any]) throws -> NativeMapTransfer.Command {
+            try JSONDecoder().decode(NativeMapTransfer.Command.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        func send(_ fields: [String: Any]) throws -> NativeMapTransfer.Reply {
+            guard let reply = helper.handle(try decode(fields), from:peer) else { fatalError("Missing comparison reply") }
+            return reply
+        }
+        let cmd = try decode(query)
+        let original = try NativeHandwriting.positionedStroke(cmd.strokes, at:cmd.origin)
+        func compare(_ drawing: PKDrawing, _ expected: NativeHandwriting.RecoveryMatch, _ reason: String) throws {
+            let bytes = drawing.dataRepresentation()
+            let start = try send(query)
+            check(start.op == "needBase", "Recovery query did not request its base")
+            let result = try send(["id":"inspect", "op":"base", "index":0, "encoding":"pencilKit",
+                                   "size":bytes.count, "data":bytes.base64EncodedString()])
+            check(result.op == "compared" && result.match == expected && result.canonical == true &&
+                  result.size == bytes.count && result.data == nil, reason)
+            let snapshot = helper.markerPreviewBase(revision:result.revision, peer:peer)
+            check(snapshot?.strokes.map(\.id) == drawing.strokes.map(\.id), "Comparison edited its supplied drawing")
+            var again = query
+            again["baseRevision"] = result.revision
+            let cached = try send(again)
+            check(cached.op == "compared" && cached.match == expected && cached.revision == result.revision,
+                  "Reading the same revision changed the comparison")
+        }
+        try compare(PKDrawing(), .absent, "Blank drawing reported a match")
+        try compare(original, .present, "Missed a saved seeded stroke after rounding its positioned path")
+        try compare(original.transformed(using:CGAffineTransform(translationX:100, y:0)), .ambiguous,
+                    "Restoring a moved stroke would duplicate the user's handwriting")
+        let s = original.strokes[0]
+        let other = PKStroke(ink:s.ink, path:s.path, transform:s.transform, randomSeed:5)
+        let elsewhere = PKDrawing(strokes:[other]).transformed(using:CGAffineTransform(translationX:100, y:0))
+        try compare(elsewhere, .absent, "The same motion at a different location with a different seed is unrelated")
+        try compare(elsewhere.appending(original), .present, "Missed the unique match among unrelated strokes")
+        try compare(PKDrawing(strokes:[other]), .ambiguous, "Keyed archives can lose the original seed")
+        try compare(PKDrawing(strokes:[s,other]), .ambiguous, "Multiple coincident paths are not a unique match")
+        let recolored = PKStroke(ink:PKInk(.pen, color:.orange), path:s.path, transform:s.transform, randomSeed:0)
+        try compare(PKDrawing(strokes:[recolored]), .ambiguous, "Wrong ink accepted as the original")
+        let eraser = try NativeHandwriting.eraserPath(.init(pts:[625135,625995,625135,626010], radius:2, mode:"partial"))
+        let erased = original.erasingPath(eraser.path)
+        check(!erased.strokes.isEmpty && erased.strokes[0].mask != nil, "Partial erase fixture did not retain a mask")
+        try compare(PKDrawing(strokes:[erased.strokes[0]]), .ambiguous, "Restoring a masked stroke would undo an erase")
+        for invalid in ["seed", "delta", "eraser", "patch"] {
+            var fields = query
+            switch invalid {
+            case "seed": fields["strokes"] = [ink.filter { $0.key != "seed" }]
+            case "eraser": fields["eraser"] = ["pts":[0,0], "radius":2] as [String:Any]
+            default: fields[invalid] = invalid == "delta"
+            }
+            let reply = try send(fields)
+            check(reply.op == "error", "Accepted invalid recovery request: " + invalid)
+        }
+        print("PASS: read-only recovery distinguishes absent, unique, moved, ambiguous and partially erased handwriting")
+    }
+
     static func checkDrawingPatches() {
         var seed: UInt32 = 19
         let original = Data((0..<131_072).map { _ -> UInt8 in
@@ -1030,6 +1107,7 @@ import PencilKit
         checkDrawingPatches()
         let largeMap = try largeMapArchive()
         if #available(macOS 27.0, *) {
+            try checkRecoveryComparison()
             try checkEditTransfers(largeMap: largeMap)
             try checkCanonicalTransfers()
         }

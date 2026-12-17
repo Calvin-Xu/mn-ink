@@ -157,6 +157,70 @@ test('map streaming negotiates a distinct capability and sends one bounded chunk
   ]);
 });
 
+test('read-only recovery needs a seeded stroke and an explicit comparison capability, never an append', () => {
+  const {window:w, message, sent, disconnect} = fixture(), replies = [], changes = [];
+  w.mnInkMapReply = r => replies.push({...r});
+  w.mnInkNativeStrokeCapability = (_, __, ___, limit, compare) => changes.push([limit, compare]);
+  const ready = {ready:true, mapTransfer:true, nativePatch:true, canonicalLimit:8192};
+  const request = {id:'recover', op:'compare', size:0, patch:true, origin, strokes:[{...strokes[0],seed:0}]};
+  message(ready);
+  w.mnTabletMapTransfer(request);
+  assert.equal(replies.at(-1).op, 'error');
+  message({...ready,nativeCompare:true});
+  assert.equal(w.mnTabletCanCompareNative(), true);
+  for (const change of [{strokes}, {patch:false}, {delta:true}, {size:8}, {eraser:{}}]) {
+    w.mnTabletMapTransfer({...request,...change});
+    assert.equal(replies.at(-1).op, 'error');
+  }
+  assert.equal(sent.length, 0);
+  w.mnTabletMapTransfer(request);
+  const id = sent[0].mapTransfer.id;
+  assert.deepEqual(sent[0].mapTransfer, {...request,id});
+  message({mapTransfer:{id,op:'needBase', index:0, rawDrawingLimit:8192}});
+  w.mnTabletMapTransfer({id:request.id,op:'base',index:0,size:3,data:'AAAA',encoding:'pencilKit'});
+  assert.equal(sent[1].mapTransfer.op, 'base');
+  const compared = {op:'compared',canonical:true,size:3,revision:'readOnly',match:'absent'};
+  message({mapTransfer:{...compared,id}});
+  assert.deepEqual(replies.at(-1), {...compared,id:request.id});
+  assert.equal(w.mnTabletIsTransferringMap(), false);
+  for (const match of ['present','ambiguous']) {
+    w.mnTabletMapTransfer({...request,baseRevision:'readOnly',hasCanonicalBase:false});
+    const current = sent.at(-1).mapTransfer;
+    assert.equal(current.op, 'compare');
+    assert.equal(current.hasCanonicalBase, false);
+    message({mapTransfer:{...compared,id}}); // Ignore a delayed response to the first query.
+    assert.equal(w.mnTabletIsTransferringMap(), true);
+    message({mapTransfer:{...compared,id:current.id,match}});
+    assert.deepEqual(replies.at(-1), {...compared,id:request.id,match});
+    assert.equal(w.mnTabletIsTransferringMap(), false);
+  }
+  assert.deepEqual(sent.map(m => m.mapTransfer.op), ['compare','base','compare','compare']);
+  w.mnTabletMapTransfer(request);
+  disconnect();
+  assert.equal(replies.at(-1).op, 'error');
+  assert.equal(w.mnTabletCanCompareNative(), false);
+  assert.deepEqual(changes, [[8192,false],[8192,true],[0,false]]);
+});
+
+test('reject ambiguous protocol states between recovery and native writes', () => {
+  const {window:w, message, sent} = fixture(), replies = [];
+  w.mnInkMapReply = r => replies.push({...r});
+  message({ready:true, mapTransfer:true, nativePatch:true, canonicalLimit:8192, nativeCompare:true});
+  const request = {id:'query', op:'compare', size:0, patch:true, origin, strokes:[{...strokes[0],seed:42}]};
+  const valid = {op:'compared',canonical:true,size:20,revision:'base',match:'present'};
+  for (const bad of [{match:'unknown'}, {op:'result'}, {op:'chunk',index:0,data:'AAAA'}, {canonical:false},
+                     {size:8193}, {revision:''}, {patch:true}, {delta:true}, {data:'AAAA'}]) {
+    w.mnTabletMapTransfer(request);
+    message({mapTransfer:{...valid,...bad,id:sent.at(-1).mapTransfer.id}});
+    assert.equal(replies.at(-1).op,'error');
+    assert.equal(w.mnTabletIsTransferringMap(),false);
+  }
+  w.mnTabletMapTransfer({...request,op:'start'});
+  message({mapTransfer:{...valid,id:sent.at(-1).mapTransfer.id}});
+  assert.equal(replies.at(-1).op,'error');
+  assert.equal(w.mnTabletIsTransferringMap(),false);
+});
+
 test('the paired page relays the negotiated raw drawing format only for the matching job and budget', () => {
   const {window:w, message, sent} = fixture(), replies = [];
   w.mnInkMapReply = reply => replies.push(reply);

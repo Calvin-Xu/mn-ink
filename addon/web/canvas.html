@@ -3026,8 +3026,11 @@ function flatToPts(flat) {
   return out;
 }
 
-window.mnInkNativeStrokeCapability = function (enabled, nativeErase, nativeDelta, canonicalLimit) {
-  send({ t: 'nativeStrokeCapability', enabled: enabled, nativeErase: nativeErase === true, nativeDelta: nativeDelta === true, canonicalLimit:canonicalLimit || 0 });
+window.mnInkNativeStrokeCapability = function (enabled, nativeErase, nativeDelta, canonicalLimit, nativeCompare) {
+  var message = { t: 'nativeStrokeCapability', enabled: enabled, nativeErase: nativeErase === true,
+    nativeDelta: nativeDelta === true, canonicalLimit:canonicalLimit || 0 };
+  if (nativeCompare === true) message.nativeCompare = true;
+  send(message);
 };
 window.mnInkTabletListening = function (listening, permission) {
   send({t: 'tabletListening', listening: listening, permission: permission});
@@ -3056,8 +3059,11 @@ window.mnInkMapReply = function (reply) {
   } else if (reply.op === 'needBase') {
     message.index = reply.index;
     if (reply.rawDrawingLimit) message.rawDrawingLimit = reply.rawDrawingLimit;
-  } else if (reply.op === 'result' || reply.op === 'unchanged') { message.size = reply.size; message.revision = reply.revision; }
-  else if (reply.op === 'error') message.error = reply.error;
+  } else if (reply.op === 'result' || reply.op === 'unchanged' || reply.op === 'compared') {
+    message.size = reply.size;
+    message.revision = reply.revision;
+    if (reply.op === 'compared') message.match = reply.match;
+  } else if (reply.op === 'error') message.error = reply.error;
   send(message);
 };
 
@@ -3198,7 +3204,8 @@ window.MNInk = window.ink = {
   },
   mapTransfer: function (request) {
     if (window.mnTabletMapTransfer) window.mnTabletMapTransfer(request);
-    else if (request && request.op === 'start') window.mnInkMapReply({ id: request.id, op: 'error', error: '平板桥接不可用' });
+    else if (request && (request.op === 'start' || request.op === 'compare'))
+      window.mnInkMapReply({ id: request.id, op: 'error', error: '平板桥接不可用' });
   },
   takeMapChunk: function (ref) {
     if (!mapChunk || mapChunk.ref !== ref) return null;
@@ -3296,7 +3303,9 @@ resize();
 renderBar();
 send({ t: 'ready' });
 if (window.mnTabletCanTransferMap && window.mnTabletCanTransferMap())
-  window.mnInkNativeStrokeCapability(true, window.mnTabletCanEraseNative && window.mnTabletCanEraseNative(), window.mnTabletCanEditStrokes && window.mnTabletCanEditStrokes(), window.mnTabletCanonicalLimit && window.mnTabletCanonicalLimit());
+  window.mnInkNativeStrokeCapability(true, window.mnTabletCanEraseNative && window.mnTabletCanEraseNative(),
+    window.mnTabletCanEditStrokes && window.mnTabletCanEditStrokes(), window.mnTabletCanonicalLimit && window.mnTabletCanonicalLimit(),
+    window.mnTabletCanCompareNative && window.mnTabletCanCompareNative());
 </script>
 </body>
 </html>

@@ -14,11 +14,13 @@
   var nativeHandwriting = false, copyRequest = null, copySerial = 0, activatedControl = null;
   window.mnTabletCanCopyHandwriting = function () { return nativeHandwriting && state === 'connected'; };
 
-  var streamAvailable = false, eraseAvailable = false, deltaAvailable = false, canonicalLimit = 0, mapJob = null, wireSerial = 0;
+  var streamAvailable = false, eraseAvailable = false, deltaAvailable = false, compareAvailable = false;
+  var canonicalLimit = 0, mapJob = null, wireSerial = 0;
   var frameLimit = 9 * 1024 * 1024; // A long stroke may carry 32,768 full-precision tilt pairs.
   window.mnTabletCanTransferMap = function () { return streamAvailable && state === 'connected'; };
   window.mnTabletCanEraseNative = function () { return eraseAvailable && window.mnTabletCanTransferMap(); };
   window.mnTabletCanEditStrokes = function () { return deltaAvailable && window.mnTabletCanTransferMap(); };
+  window.mnTabletCanCompareNative = function () { return compareAvailable && window.mnTabletCanTransferMap(); };
   window.mnTabletCanonicalLimit = function () { return canonicalLimit; };
   window.mnTabletIsTransferringMap = function () { return !!mapJob; };
 
@@ -67,17 +69,21 @@
     window.mnInkMapReply({ id: id, op: 'error', error: error });
     finishMapJob();
   }
-  function setMapCapability(enabled, erase, delta, newLimit) {
+  function setMapCapability(enabled, erase, delta, newLimit, compare) {
     erase = enabled && erase === true;
     delta = enabled && delta === true;
     newLimit = enabled && Number.isSafeInteger(newLimit) && newLimit > 0 ? newLimit : 0;
-    if (streamAvailable === enabled && eraseAvailable === erase && deltaAvailable === delta && canonicalLimit === newLimit) return;
+    compare = newLimit > 0 && compare === true;
+    if (streamAvailable === enabled && eraseAvailable === erase && deltaAvailable === delta &&
+        canonicalLimit === newLimit && compareAvailable === compare) return;
     streamAvailable = enabled;
     eraseAvailable = erase;
     deltaAvailable = delta;
+    compareAvailable = compare;
     canonicalLimit = newLimit;
-    if (mapJob && (!enabled || mapJob.erase && !erase || mapJob.delta && !delta || mapJob.patch && !newLimit)) failMapJob('平板桥接已断开');
-    if (window.mnInkNativeStrokeCapability) window.mnInkNativeStrokeCapability(enabled, erase, delta, newLimit);
+    if (mapJob && (!enabled || mapJob.erase && !erase || mapJob.delta && !delta ||
+        mapJob.patch && !newLimit || mapJob.compare && !compare)) failMapJob('平板桥接已断开');
+    if (window.mnInkNativeStrokeCapability) window.mnInkNativeStrokeCapability(enabled, erase, delta, newLimit, compare);
   }
   function touchMapJob() {
     clearTimeout(mapJob.timer);
@@ -90,10 +96,13 @@
     if (!request || typeof request.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(request.id)) return;
     var id = request.id, op = request.op, command;
     try {
-      if (op === 'start') {
+      if (op === 'start' || op === 'compare') {
         if (mapJob && mapJob.id === id) return;
         if (mapJob || !window.mnTabletCanTransferMap()) throw new Error('平板桥接尚未就绪');
         if (!Number.isSafeInteger(request.size) || request.size < 0) throw new Error('原生笔迹数据无效');
+        if (op === 'compare' && (!window.mnTabletCanCompareNative() || request.patch !== true ||
+            request.eraser || !request.strokes || !request.strokes[0] || !inkValidStrokeSeed(request.strokes[0].seed)))
+          throw new Error('Unable to compare this stroke with the native drawing.');
         command = {id:'s' + (++wireSerial).toString(36), op:op, size:request.size};
         if (request.patch === true) {
           if (!canonicalLimit || request.delta || request.size !== 0) throw new Error('Incompatible drawing patch request.');
@@ -120,10 +129,12 @@
           command.strokes = request.strokes;
           command.origin = {x:request.origin.x, y:request.origin.y};
         }
-        mapJob = {id:id, wireId:command.id, timer:null, erase:!!eraser, delta:command.delta === true, patch:command.patch === true, baseRevision:request.baseRevision};
+        mapJob = {id:id, wireId:command.id, timer:null, erase:!!eraser, compare:op === 'compare',
+          delta:command.delta === true, patch:command.patch === true, baseRevision:request.baseRevision};
         if (typeof request.baseRevision === 'string') command.baseRevision = request.baseRevision;
       } else {
         if (!mapJob || mapJob.id !== id) return;
+        if (mapJob.compare && op !== 'base' && op !== 'cancel') throw new Error('Read-only comparison cannot edit a drawing.');
         command = { id: mapJob.wireId, op: op };
         if (op === 'base') {
           if (!Number.isSafeInteger(request.size) || request.size <= 0 || !inkValidMapChunk(request.data)) throw new Error('无效的原生笔迹分块');
@@ -158,6 +169,22 @@
     if (!mapJob || !wire || wire.id !== mapJob.wireId) return;
     if (wire.op === 'error') { failMapJob(String(wire.error || '原生笔迹传输失败').slice(0, 256)); return; }
     var reply = { id: mapJob.id, op: wire.op };
+    // A comparison can request the base, but can never deliver edited bytes.
+    if (mapJob.compare && wire.op !== 'needBase') {
+      if (wire.op !== 'compared' || wire.canonical !== true || wire.delta || wire.patch || wire.data != null ||
+          ['absent', 'present', 'ambiguous'].indexOf(wire.match) < 0 ||
+          !Number.isSafeInteger(wire.size) || wire.size <= 0 || wire.size > canonicalLimit ||
+          typeof wire.revision !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(wire.revision)) {
+        failMapJob('Invalid native handwriting comparison.'); return;
+      }
+      reply.canonical = true;
+      reply.match = wire.match;
+      reply.size = wire.size;
+      reply.revision = wire.revision;
+      window.mnInkMapReply(reply);
+      finishMapJob();
+      return;
+    }
     if (wire.op === 'result' || wire.op === 'unchanged') {
       if ((wire.delta === true) !== mapJob.delta) { failMapJob('Unexpected native edit format.'); return; }
       if ((wire.canonical === true) !== mapJob.patch) { failMapJob('Unexpected native drawing encoding.'); return; }
@@ -662,7 +689,8 @@
         state = 'connected'; retryDelay = 500;
         setPreviewCapability(data.penPreview === true && data.mapTransfer === true);
         setCopyCapability(data.nativeHandwriting === true);
-        setMapCapability(data.mapTransfer === true, data.nativeErase, data.nativeDelta, data.nativePatch && data.canonicalLimit);
+        setMapCapability(data.mapTransfer === true, data.nativeErase, data.nativeDelta,
+          data.nativePatch && data.canonicalLimit, data.nativeCompare);
         return;
       }
       if (state !== 'connected') return;

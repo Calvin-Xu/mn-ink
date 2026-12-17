@@ -54,7 +54,7 @@ function inkQueueNativeStroke(views, s, m, pdfPage) {
     }
     // Capture absolute map coordinates and the raw pen angles before the map
     // can scroll or a card used as the stroke's anchor can move.
-    inkWriteNativeBackup(ui.topicId, s, 'pending', drawing);
+    inkWriteNativeBackup(ui.topicId, s, 'pending', drawing, pdf && pdfPage.writingTarget);
   } catch (e) {
     inkHud(ui.addon, 'Saved in MN Ink only. Unable to prepare native handwriting.', 5);
     return false;
@@ -214,7 +214,7 @@ function inkNativeBackups(topicId) {
   return value ? JSON.parse(String(value)) : {};
 }
 
-function inkWriteNativeBackup(topicId, s, state, drawing) {
+function inkWriteNativeBackup(topicId, s, state, drawing, writingTarget, failure) {
   var items = inkNativeBackups(topicId);
   if (state) {
     var entry = items[s.id];
@@ -225,6 +225,11 @@ function inkWriteNativeBackup(topicId, s, state, drawing) {
     }
     entry.state = state;
     if (drawing) entry.mapDrawing = drawing;
+    // A page number is insufficient for later replay. Keep the identity of
+    // the selected layer and linked storage page from physical pen-down.
+    if (typeof writingTarget === 'string' && writingTarget) entry.writingTarget = writingTarget;
+    if (failure) entry.failure = {reason:String(failure).slice(0, 240), time:Date.now(),
+      host:String(inkApp().appVersion || ''), addon:typeof INK_VERSION === 'string' ? INK_VERSION : ''};
   } else {
     delete items[s.id];
   }
@@ -260,6 +265,8 @@ function inkReportNativeRecovery(ui) {
   Object.keys(records).forEach(function (id) {
     var page = INK_PANES[records[id].stroke && /^page:/.test(records[id].stroke.a) ? 'doc' : 'map'];
     if (page && page.nativeStrokes && page.nativeStrokes[id]) return;
+    if (records[id].state === 'local' && records[id].writingTarget && INK_PANES.doc)
+      INK_PANES.doc.checkRecovery = true;
     if (records[id].state === 'local' || records[id].state === 'pending') local++;
     if (records[id].state === 'inserting') uncertain++;
   });
@@ -273,6 +280,15 @@ function inkReportNativeRecovery(ui) {
 }
 
 function inkFallbackNativeStroke(ui, job, reason) {
+  if (job.recover) {
+    // It might have been deleted or edited while verification was in flight.
+    // Never recreate a local original or downgrade a write receipt.
+    if (!ui.recoveryNotice) {
+      ui.recoveryNotice = true;
+      inkHud(ui.addon, 'Recovery paused. The original ink was kept. ' + (reason || ''), 6);
+    }
+    return;
+  }
   if (job.eraser) {
     inkHud(ui.addon, '擦除未完成 · Native erase could not be completed. ' + (reason || ''), 4);
     return;
@@ -283,7 +299,11 @@ function inkFallbackNativeStroke(ui, job, reason) {
       inkApply({ add: [job.stroke], remove: [] });
     }
     inkCommit('书写');
-    inkWriteNativeBackup(ui.topicId, job.stroke, 'local');
+    inkWriteNativeBackup(ui.topicId, job.stroke, 'local', null, null, reason);
+    if (job.docTarget && job.docTarget.writingTarget) {
+      ui.recoveryTargets = null;
+      ui.checkRecovery = true;
+    }
   }
   if (reason && ui.nativeSaveError !== reason) {
     ui.nativeSaveError = reason;
@@ -294,8 +314,7 @@ function inkFallbackNativeStroke(ui, job, reason) {
 function inkDrainNativeStrokes(ui) {
   var jobs = ui.nativeStrokes;
   if (!jobs) return;
-  if (ui.nativeCanvasTimer) ui.nativeCanvasTimer.invalidate();
-  ui.nativeCanvasTimer = null;
+  inkResetNativeCanvasWait(ui);
   if (ui.nativeRetryTimer) ui.nativeRetryTimer.invalidate();
   ui.nativeRetryTimer = null;
   var inFlight = ui.nativeInFlight;
@@ -332,7 +351,8 @@ function inkActiveNativeJob(ui, job) {
 // stroke was bound to. Keep the head of the queue to preserve z-order. Every
 // attempt starts from a fresh drawing and uses a different wire request ID.
 function inkRetryNativeMerge(ui, job) {
-  if (job.eraser || job.submitted || job.conflicts > 3 || !job.canvas || INK_CLOSING || !inkActiveNativeJob(ui, job)) return false;
+  if (job.eraser || job.submitted || job.conflicts > 3 || !job.canvas || !inkActiveNativeJob(ui, job)) return false;
+  if (INK_CLOSING && !(Date.now() + 250 < INK_CLOSING.nativeDeadline)) return false;
   var live = inkFindViews(ui.addon);
   if (!inkNativeJobMatches(ui, job, live)) return false;
   var failures = job.transportFailures || 0;
@@ -343,10 +363,12 @@ function inkRetryNativeMerge(ui, job) {
   ui.nativeInFlight = null;
   job.retryPending = true;
   if (!failures) inkHud(ui.addon, '原生手写等待重试 · Native save interrupted. Keeping the stroke and retrying.', 4);
-  ui.nativeRetryTimer = NSTimer.scheduledTimerWithTimeInterval(failures ? 4 : 1, false, function () {
+  var timer = NSTimer.scheduledTimerWithTimeInterval(INK_CLOSING ? 0.25 : failures ? 4 : 1, false, function () {
+    if (ui.nativeRetryTimer !== timer) return;
     ui.nativeRetryTimer = null;
     if (ui.nativeStrokeCapability) inkResumeNativeMerge(ui, job);
   });
+  ui.nativeRetryTimer = timer;
   return true;
 }
 
@@ -359,7 +381,7 @@ function inkResumeNativeMerge(ui, job) {
 }
 
 function inkWaitForBridge(ui, job) {
-  if (INK_CLOSING) throw new Error('The tablet bridge is disconnected.');
+  if (INK_CLOSING && !(Date.now() < INK_CLOSING.nativeDeadline)) throw new Error('The tablet bridge is disconnected.');
   if (job.bridgeDeadline) {
     var remaining = job.bridgeDeadline - Date.now();
     if (remaining <= 0) throw new Error('The tablet bridge did not connect.');
@@ -376,6 +398,23 @@ function inkWaitForBridge(ui, job) {
     ui.nativeOfflineNotice = true;
     inkHud(ui.addon, '等待平板桥接 · Strokes are queued while the tablet bridge connects.', 4);
   }
+}
+
+function inkResetNativeCanvasWait(ui) {
+  if (ui.nativeCanvasTimer) ui.nativeCanvasTimer.invalidate();
+  ui.nativeCanvasTimer = null;
+  ui.nativeCanvasDeadline = ui.nativeLayerLoadStarted = null;
+  ui.nativeWaitNotice = false;
+}
+
+function inkPollNativeCanvas(ui, delay) {
+  if (ui.nativeCanvasTimer) return;
+  var timer = NSTimer.scheduledTimerWithTimeInterval(delay, false, function () {
+    if (ui.nativeCanvasTimer !== timer) return;
+    ui.nativeCanvasTimer = null;
+    inkStartNativeMerge(ui);
+  });
+  ui.nativeCanvasTimer = timer;
 }
 
 function inkStartNativeMerge(ui) {
@@ -416,20 +455,21 @@ function inkStartNativeMerge(ui) {
         inkWaitForBridge(ui, job);
         return;
       }
+      // One readiness budget for the entire blocked queue. Additional pen
+      // lifts and repeated attempts to open handwriting must not restart it.
+      if (!ui.nativeCanvasDeadline) ui.nativeCanvasDeadline = Date.now() + 15000;
       if (ctx && inkEnsureNativeSurface(ui, live, true, job.stroke.a)) {
         try { inkBindNativeJob(job, ctx); }
         catch (e) {
           // The first pen-up can land while the identified slot is loading
           // its new handwriting layer. Only unbound pen additions can wait.
-          if (!e.pdfLayerLoading || job.eraser || INK_CLOSING) throw e;
           var now = Date.now();
-          if (job.layerLoadStarted == null) job.layerLoadStarted = now;
-          if (now - job.layerLoadStarted >= 3000) throw e;
-          if (!ui.nativeCanvasTimer) ui.nativeCanvasTimer = NSTimer.scheduledTimerWithTimeInterval(0.1, false, function () {
-            ui.nativeCanvasTimer = null;
-            inkStartNativeMerge(ui);
-          });
-          if (!job.layerRefreshRequested && now - job.layerLoadStarted >= 400) inkReloadPagedTarget(ctx, job);
+          if (!e.pdfLayerLoading || job.eraser || now >= ui.nativeCanvasDeadline ||
+              INK_CLOSING && !(now < INK_CLOSING.nativeDeadline)) throw e;
+          if (ui.nativeLayerLoadStarted == null) ui.nativeLayerLoadStarted = now;
+          if (now - ui.nativeLayerLoadStarted >= 3000) throw e;
+          inkPollNativeCanvas(ui, 0.1);
+          if (!job.layerRefreshRequested && now - ui.nativeLayerLoadStarted >= 400) inkReloadPagedTarget(ctx, job);
           return;
         }
       } else if (inkAwaitingNativeSurface(ui, live)) {
@@ -438,15 +478,14 @@ function inkStartNativeMerge(ui) {
           ui.nativeWaitNotice = true;
           inkHud(ui.addon, '笔画已排队。请在 MarginNote 的「手写」栏选一支笔。\nStrokes are queued. Select a pen in MarginNote’s Handwriting toolbar to save them.', 8);
         }
-        if (!ui.nativeCanvasTimer) ui.nativeCanvasTimer = NSTimer.scheduledTimerWithTimeInterval(elapsed < 1500 ? 0.05 : 0.5, false, function () {
-          ui.nativeCanvasTimer = null;
-          inkStartNativeMerge(ui);
-        });
+        inkPollNativeCanvas(ui, elapsed < 1500 ? 0.05 : 0.5);
         return;
+      } else if (Date.now() >= ui.nativeCanvasDeadline) {
+        throw new Error('The native handwriting canvas did not open in time.');
       } else throw new Error('The native handwriting surface changed or is unsupported in this view.');
-      ui.nativeWaitNotice = false;
     }
     if (!inkNativeJobMatches(ui, job, live)) throw new Error('The handwriting surface changed.');
+    inkResetNativeCanvasWait(ui);
     if (!ui.nativeStrokeCapability) {
       inkWaitForBridge(ui, job);
       return;
@@ -459,6 +498,7 @@ function inkStartNativeMerge(ui) {
     if (!inkActiveNativeJob(ui, job)) return;
     job.liveDrawing = original;
     job.original = NSSet.setWithObject(original);
+    if (job.recover) job.comparing = true;
     inkOpenMapStream(ui, job);
   } catch (e) {
     if (inkActiveNativeJob(ui, job)) {
@@ -505,6 +545,7 @@ function inkEndNativeMerge(ui, job, complete) {
   ui.nativeInFlight = null;
   delete ui.nativeStrokes[job.stroke.id];
   ui.nativeOrder.shift();
+  if (!ui.nativeOrder.length) inkResetNativeCanvasWait(ui);
   inkSettleStrokePreview(job);
   inkStartNativeMerge(ui);
   if (!ui.nativeOrder.length && typeof INK_TOOLBAR !== 'undefined' && INK_TOOLBAR) inkUpdateToolbarContext();
@@ -553,6 +594,7 @@ function inkApplyMergedMap(ui, job, stream) {
   if (expected.containsObject(job.liveDrawing)) throw new Error('The merged drawing contains no change.');
   // Decoding the response and writing the recovery file can take time. Read
   // the current target and drawing after both, immediately before the setter.
+  if (job.recover && !inkRecoveryUnchanged(ui, job)) throw new Error('The local ink changed during recovery.');
   if (!job.eraser) inkWriteNativeBackup(ui.topicId, job.stroke, 'inserting');
   if (!inkActiveNativeJob(ui, job) || job.stream !== stream) return;
   var fresh, sameTarget, current;
@@ -562,12 +604,12 @@ function inkApplyMergedMap(ui, job, stream) {
     current = sameTarget && inkGetNativeDrawing(job.canvas);
   } catch (e) {
     if (!job.eraser && inkActiveNativeJob(ui, job) && job.stream === stream)
-      inkWriteNativeBackup(ui.topicId, job.stroke, 'pending');
+      inkWriteNativeBackup(ui.topicId, job.stroke, job.recover ? 'local' : 'pending');
     throw e;
   }
   if (!inkActiveNativeJob(ui, job) || job.stream !== stream) return;
   if (!current || !job.original.containsObject(current)) {
-    if (!job.eraser) inkWriteNativeBackup(ui.topicId, job.stroke, 'pending');
+    if (!job.eraser) inkWriteNativeBackup(ui.topicId, job.stroke, job.recover ? 'local' : 'pending');
     if (!sameTarget) throw new Error('The handwriting surface changed.');
     if (!current) throw new Error('Unable to read the native drawing.');
     if (job.eraser) throw new Error('The native drawing changed during the eraser gesture.');
@@ -595,6 +637,10 @@ function inkApplyMergedMap(ui, job, stream) {
     inkCloseMapStream(ui, job, true);
   }
   try {
+    if (job.recover) {
+      inkFinishRecovery(ui, job, expected);
+      return;
+    }
     if (!job.eraser) {
       inkUnrenderStroke(job.stroke.id);
       inkWriteNativeBackup(ui.topicId, job.stroke, null);

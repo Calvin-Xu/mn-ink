@@ -73,6 +73,12 @@ For a very long stroke the live view can switch to its local outline after 4,096
 
 ### Large drawings, recovery and undo
 
+**A local-only warning means the Mac kept recovery data.** The count can include previous sessions. On MarginNote 5.0.3 and 5.0.4, MN Ink checks that a paged PDF has loaded the requested document, page, handwriting layer and backing storage. It asks an idle page to refresh a stale binding. Done allows queued strokes a short grace period and waits for active transfers to finish.
+
+With the paired Mac builds from 0.5.32, an unchanged local PDF stroke with a recorded paged destination can be recovered when that page and layer are visible again. MN Ink checks the saved add-on record against the live study and asks the bridge to compare the path, brush, pressure, tilt and texture seed with the native drawing. It appends only a missing stroke and verifies the drawing before removing the add-on copy. A changed native drawing forces another check. A matching existing stroke needs no second insertion.
+
+Writes with an uncertain result, changed or deleted originals, ambiguous matches and records without a verified destination are excluded from automatic replay. This includes older journals and map or continuous-scroll records without a per-page layer identity. Check the original study in MarginNote before rewriting anything. Recovery files stay on the Mac under `Documents/MNInk/Recovery` in MarginNote’s container. Native handwriting syncs through MarginNote.
+
 On **stock iPad MarginNote**, Apple Pencil writing, lasso, erasing and sync use MarginNote’s own handwriting. MN Ink’s Mac memory and transfer limits apply only to edits made through the Mac extension.
 
 **On MarginNote 5.0.3 for Mac**, the first edit to a page or mind-map layer can require one full transfer in each direction. For later pen and eraser edits, the extension and bridge keep the last confirmed version. The bridge sends ranges to reuse plus the new bytes. The extension reconstructs a complete native drawing in memory and checks that the original is still on the same canvas before replacing it. Switching to a layer that has changed on the iPad, reopening the toolbar, or losing the cached revision can require a fresh transfer. PencilKit can also rewrite much of its representation, particularly when a partial erase first introduces a stroke mask. Such an edit can require a full replacement. In one 50,000-stroke test, an append sent about 5 KB for a 13 MB drawing. The first partial erase sent about 13 MB.

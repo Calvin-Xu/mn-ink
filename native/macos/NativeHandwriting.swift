@@ -256,8 +256,12 @@ enum NativeHandwriting {
 
     private static func retainsPath(_ before: PKStroke, _ after: PKStroke) -> Bool {
         if #available(macOS 27.0, *), before.id != after.id { return false }
+        return before.ink.inkType == after.ink.inkType && sameCenterline(before, after)
+    }
+
+    private static func sameCenterline(_ before: PKStroke, _ after: PKStroke) -> Bool {
         let source = before.path, stored = after.path
-        guard source.count == stored.count, before.ink.inkType == after.ink.inkType else { return false }
+        guard source.count == stored.count else { return false }
         // PencilKit may recompute integer renderBounds. Validate the actual
         // centerline at drawing coordinates, allowing single-precision positions.
         let sourceTransform = before.transform, storedTransform = after.transform
@@ -266,6 +270,44 @@ enum NativeHandwriting {
             let tolerance = max(0.125, CGFloat(Float(max(abs(a.x), abs(a.y))).ulp))
             return abs(a.x - b.x) <= tolerance && abs(a.y - b.y) <= tolerance
         }
+    }
+
+    enum RecoveryMatch: String, Encodable { case absent, present, ambiguous }
+
+    // A rebuilt path has a fresh PencilKit ID. The recorded texture seed
+    // survives ordinary native saves, but a keyed archive may replace it.
+    // Neither seed nor geometry alone proves the stroke is safe to retire.
+    @available(macOS 13.0, *)
+    static func recoveryMatch(_ expected: PKStroke, in drawing: PKDrawing) -> RecoveryMatch {
+        var match = RecoveryMatch.absent
+        for stroke in drawing.strokes {
+            let sameSeed = stroke.randomSeed == expected.randomSeed
+            guard sameCenterline(expected, stroke) else {
+                // A lasso move or a split fragment can retain its old seed.
+                if sameSeed { return .ambiguous }
+                continue
+            }
+            // Partial erasure can leave a complete centerline under a mask.
+            // Never reinsert its erased pixels or silently retire a conflict.
+            guard match == .absent, sameSeed, stroke.mask == nil,
+                  stroke.ink.inkType == expected.ink.inkType,
+                  let actual = stroke.ink.color.usingColorSpace(.sRGB),
+                  let wanted = expected.ink.color.usingColorSpace(.sRGB),
+                  abs(actual.redComponent - wanted.redComponent) <= 0.001,
+                  abs(actual.greenComponent - wanted.greenComponent) <= 0.001,
+                  abs(actual.blueComponent - wanted.blueComponent) <= 0.001,
+                  abs(actual.alphaComponent - wanted.alphaComponent) <= 0.001,
+                  stroke.transform.a == 1, stroke.transform.d == 1,
+                  stroke.transform.b == 0, stroke.transform.c == 0 else { return .ambiguous }
+            for (p, q) in zip(expected.path, stroke.path) {
+                guard abs(p.size.width - q.size.width) <= 0.001, abs(p.size.height - q.size.height) <= 0.001,
+                      abs(p.force - q.force) <= 0.001, abs(p.opacity - q.opacity) <= 0.001,
+                      abs(p.altitude - q.altitude) <= 0.001,
+                      abs((p.azimuth - q.azimuth).remainder(dividingBy: 2 * .pi)) <= 0.001 else { return .ambiguous }
+            }
+            match = .present
+        }
+        return match
     }
 
     static func loadMap(_ archive: Data, raw: Bool = false, expansionBudget: UInt? = nil, canonicalLimit: Int? = nil) throws -> PKDrawing {

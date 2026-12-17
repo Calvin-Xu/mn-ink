@@ -14,13 +14,13 @@ function inkMapStreamTimer(ui, job, stream) {
 }
 
 function inkOpenMapStream(ui, job) {
-  var stream = {id: job.stroke.id + '_' + job.retries, phase: 'start', index: 0};
+  var stream = {id: (job.recover ? inkNewId() : job.stroke.id) + '_' + job.retries, phase: 'start', index: 0};
   job.stream = stream;
   var request = job.eraser ? {size:0, eraser:job.eraser} : {size:0, origin:job.origin, strokes:job.strokes};
   var drawing = job.liveDrawing;
   // Some MarginNote builds expose only an opaque PKDrawing. Detect this
   // before requesting a delta that the host could not apply.
-  var local = ui.nativeDeltaCapability && !ui.nativeOpaqueEdits &&
+  var local = !job.recover && ui.nativeDeltaCapability && !ui.nativeOpaqueEdits &&
     (typeof drawing.drawingByAppendingDrawing === 'function' || typeof drawing.performSelectorWithObject === 'function');
   if (local && job.eraser) {
     try {
@@ -57,7 +57,7 @@ function inkOpenMapStream(ui, job) {
     stream.baseCache = cache;
   } else ui.nativeRevision = null;
   inkMapStreamTimer(ui, job, stream);
-  inkMapCommand(ui, stream, 'start', request);
+  inkMapCommand(ui, stream, job.comparing ? 'compare' : 'start', request);
 }
 
 function inkCloseMapStream(ui, job, confirmed) {
@@ -93,6 +93,10 @@ function inkReceiveMapTransfer(ui, msg) {
   if (!stream || stream.id !== msg.id || !inkActiveNativeJob(ui, job)) return;
   try {
     if (msg.op === 'error') throw new Error(msg.error || 'The native handwriting transfer failed.');
+    if (job.comparing && msg.op !== 'needBase') {
+      inkCheckRecoveryResult(ui, job, stream, msg);
+      return;
+    }
     if ((msg.op === 'result' || msg.op === 'unchanged') &&
         (!!stream.delta !== (msg.delta === true) || !!stream.canonical !== (msg.canonical === true)))
       throw new Error('Unexpected native edit format.');

@@ -2,6 +2,7 @@
 // No global input events, notebooks or installed helpers are used.
 import AppKit
 import IOKit.hidsystem
+import PencilKit
 import WebKit
 import ObjectiveC
 
@@ -115,6 +116,32 @@ private func evaluate(_ expression: String, in web: WKWebView) throws -> Any? {
 
 @main
 private enum WebKitStrokeTest {
+    @available(macOS 13.0, *)
+    static func checkRecovery(in web: WKWebView, host: TestHost) throws {
+        try wait(until: { host.messages.contains { $0["t"] as? String == "nativeStrokeCapability" &&
+            $0["nativeCompare"] as? Bool == true } }, for: "native recovery handshake")
+        let query = ##"{"id":"recover","op":"compare","size":0,"patch":true,"origin":{"x":6,"y":7},"strokes":[{"ink":"pen","color":"#998833","seed":0,"opacity":1,"pts":[0,0,0.1,1,1,5,8,0.7,4,3]}]}"##
+        let command = try JSONDecoder().decode(NativeMapTransfer.Command.self, from:Data(query.utf8))
+        let bytes = try NativeHandwriting.positionedStroke(command.strokes, at:command.origin).dataRepresentation()
+        func replies() -> [[String: Any]] {
+            host.messages.filter { $0["t"] as? String == "mapTransfer" && $0["id"] as? String == "recover" }
+        }
+        _ = try evaluate("ink.mapTransfer(\(query))", in:web)
+        try wait(until: { !replies().isEmpty }, for:"comparison base request")
+        guard replies()[0]["op"] as? String == "needBase" else { throw Failure("Missing comparison base request") }
+        _ = try evaluate("""
+            ink.mapTransfer({id:'recover',op:'base',index:0,size:\(bytes.count),encoding:'pencilKit',data:'\(bytes.base64EncodedString())'})
+            """, in:web)
+        try wait(until: { replies().count > 1 }, for:"comparison result")
+        let response = replies()[1]
+        guard response["op"] as? String == "compared", response["match"] as? String == "present",
+              response["size"] as? Int == bytes.count, response["revision"] is String, response["canonical"] as? Bool == true,
+              try evaluate("window.mnTabletIsTransferringMap()", in:web) as? Bool == false else {
+            throw Failure("Recovery did not return the verified original drawing")
+        }
+        print("PASS: paired WebKit comparison recognizes an existing stroke without requesting a write")
+    }
+
     static func main() {
         do { try run() } catch {
             FileHandle.standardError.write(Data(("FAIL: " + error.localizedDescription + "\n").utf8))
@@ -160,6 +187,7 @@ private enum WebKitStrokeTest {
         try wait(until: { host.messages.contains { $0["t"] as? String == "ready" } }, for: "MN Ink page")
         try wait(until: { (try? evaluate("window.mnTabletBridgeState?.()", in: web)) as? String == "connected" },
                  for: "authenticated drawing page")
+        if #available(macOS 13.0, *) { try checkRecovery(in:web, host:host) }
         var input = TabletInput()
         var serial = 0
         func send(_ type: NSEvent.EventType, x: Int, y: Int, pressure: Double, deliverDOM: Bool) throws {
