@@ -16,6 +16,13 @@
 
   var streamAvailable = false, eraseAvailable = false, deltaAvailable = false, compareAvailable = false;
   var canonicalLimit = 0, mapJob = null, wireSerial = 0;
+  var host = null;
+  window.mnTabletHost = function () { return host; };
+  window.mnInkSendHealth = function (code) {
+    if (!host || host.schema !== 1 || state !== 'connected' || !socket) return;
+    try { socket.send(JSON.stringify({nativeHealth:code, addon:'__INK_VERSION__'})); }
+    catch (_) { socket.close(); }
+  };
   var frameLimit = 9 * 1024 * 1024; // A long stroke may carry 32,768 full-precision tilt pairs.
   window.mnTabletCanTransferMap = function () { return streamAvailable && state === 'connected'; };
   window.mnTabletCanEraseNative = function () { return eraseAvailable && window.mnTabletCanTransferMap(); };
@@ -69,13 +76,15 @@
     window.mnInkMapReply({ id: id, op: 'error', error: error });
     finishMapJob();
   }
-  function setMapCapability(enabled, erase, delta, newLimit, compare) {
+  function setMapCapability(enabled, erase, delta, newLimit, compare, nextHost) {
     erase = enabled && erase === true;
     delta = enabled && delta === true;
     newLimit = enabled && Number.isSafeInteger(newLimit) && newLimit > 0 ? newLimit : 0;
     compare = newLimit > 0 && compare === true;
+    nextHost = enabled && nextHost && nextHost.schema === 1 ? nextHost : null;
     if (streamAvailable === enabled && eraseAvailable === erase && deltaAvailable === delta &&
-        canonicalLimit === newLimit && compareAvailable === compare) return;
+        canonicalLimit === newLimit && compareAvailable === compare && host === nextHost) return;
+    host = nextHost;
     streamAvailable = enabled;
     eraseAvailable = erase;
     deltaAvailable = delta;
@@ -83,7 +92,7 @@
     canonicalLimit = newLimit;
     if (mapJob && (!enabled || mapJob.erase && !erase || mapJob.delta && !delta ||
         mapJob.patch && !newLimit || mapJob.compare && !compare)) failMapJob('平板桥接已断开');
-    if (window.mnInkNativeStrokeCapability) window.mnInkNativeStrokeCapability(enabled, erase, delta, newLimit, compare);
+    if (window.mnInkNativeStrokeCapability) window.mnInkNativeStrokeCapability(enabled, erase, delta, newLimit, compare, host);
   }
   function touchMapJob() {
     clearTimeout(mapJob.timer);
@@ -690,10 +699,14 @@
         setPreviewCapability(data.penPreview === true && data.mapTransfer === true);
         setCopyCapability(data.nativeHandwriting === true);
         setMapCapability(data.mapTransfer === true, data.nativeErase, data.nativeDelta,
-          data.nativePatch && data.canonicalLimit, data.nativeCompare);
+          data.nativePatch && data.canonicalLimit, data.nativeCompare, data.host);
         return;
       }
       if (state !== 'connected') return;
+      if (data.host) {
+        setMapCapability(streamAvailable, eraseAvailable, deltaAvailable, canonicalLimit, compareAvailable, data.host);
+        return;
+      }
       if (data.penPreview) { receivePreview(data.penPreview); return; }
       if (data.mapTransfer) { receiveMapReply(data.mapTransfer); return; }
       if (data.nativeHandwritingResult) {

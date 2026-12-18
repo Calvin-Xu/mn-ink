@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import ImageIO
 import IOKit.hidsystem
+import MachO
 import PencilKit
 
 // Build with TabletInput.swift and BridgeServer.swift. Runs without a physical tablet or Input Monitoring.
@@ -409,6 +410,24 @@ import PencilKit
         check(ready["ready"] as? Bool == true && ready["monitoring"] as? Bool == false
               && ready["inputMonitoringGranted"] as? Bool == false, "Failed pairing or permission status")
         check(ready["nativeHandwriting"] as? Bool == true, "Missing explicit copy capability")
+        check((ready["paneChecks"] as? [[String:String]])?.isEmpty == true, "Unpaired or own status exposed")
+        var health: BridgeServer.HealthReport?
+        server.onHealthChange = { health = $0 }
+        try await paired.send(.string(#"{"nativeHealth":"layer","addon":"0.5.33"}"#))
+        for _ in 0..<100 where health == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        check(health?.nativeHealth == .layer, "Layer warning missing")
+        let otherPane = client()
+        try await otherPane.send(.string("{\"token\":\"\(token)\"}"))
+        let otherReady = try await json(otherPane)
+        check(otherReady["paneChecks"] as? [[String:String]] == [["code":"layer","addon":"0.5.33"]], "Missing peer check")
+        try await otherPane.send(.string(#"{"nativeHealth":"","addon":"0.5.33"}"#))
+        for _ in 0..<100 where server.checkedPanes != 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+        check(server.checkedPanes == 2 && health?.nativeHealth == .layer, "A healthy pane hid another pane's warning")
+        otherPane.cancel(with: .normalClosure, reason: nil)
+        try await paired.send(.string(#"{"nativeHealth":"","addon":"0.5.33"}"#))
+        for _ in 0..<100 where health?.nativeHealth != .healthy { try await Task.sleep(nanoseconds: 10_000_000) }
+        check(health?.nativeHealth == .healthy, "Warning did not clear on successful recheck")
+        print("PASS: bridge reports both pane checks without masking a failure or sharing study details")
         check(ready["mapTransfer"] as? Bool == true, "Missing native stroke encoder capability")
         check(ready["nativeDelta"] as? Bool == true && ready["nativePatch"] as? Bool == true &&
               ready["canonicalLimit"] as? Int == NativeMapTransfer.canonicalBudget, "Missing handwriting transfer capabilities")
@@ -1098,7 +1117,54 @@ import PencilKit
               String(erasure.size!) + " in " + String(eraseMS) + " ms; includes PencilKit encode/decode, indexing and verification")
     }
 
+    static func checkHostProbe() throws {
+        let fixture = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+        #if arch(arm64)
+        let cpu = Int(CPU_TYPE_ARM64)
+        #else
+        let cpu = Int(CPU_TYPE_X86_64)
+        #endif
+        let loader = try PDFPageMetadata.verify(fixture, cpu: cpu)
+        check(loader, "Valid page class rejected")
+        func changed(_ symbol: String, first: UInt8 = 0x58) -> Data {
+            var copy = fixture
+            guard let range = copy.range(of: Data((symbol + "\0").utf8)) else { fatalError(symbol) }
+            copy[range.lowerBound] = first
+            return copy
+        }
+        for name in ["PDFPageScrollView", "mn_writingStateSnapshot", "mn_writingTargetSnapshot",
+                     "bookSketchLoaded", "mn_writingLoadedTarget", "@\"NSDictionary\"", "@16@0:8", "Q16@0:8"] {
+            var altered = changed(name)
+            altered.append(Data((name + "\0").utf8)) // An unrelated symbol is insufficient.
+            check((try? PDFPageMetadata.verify(altered, cpu: cpu)) == nil, "Accepted missing or altered \(name)")
+        }
+        for name in ["loadBookSketch", "v16@0:8"] {
+            let reload = try PDFPageMetadata.verify(changed(name), cpu: cpu)
+            check(!reload, "Enabled an unverified optional loader")
+        }
+        for name in ["accessInstanceVariablesDirectly", "valueForKey:"] {
+            let override = changed("X" + name.dropFirst(), first: name.utf8.first!)
+            check((try? PDFPageMetadata.verify(override, cpu: cpu)) == nil, "Accepted KVC override \(name)")
+        }
+        for length in [0, 3, 25, 32, fixture.count / 2, fixture.count - 1] {
+            check((try? PDFPageMetadata.verify(fixture.prefix(length), cpu: cpu)) == nil, "Truncated binary accepted")
+        }
+        var fat = Data([0xca, 0xfe, 0xba, 0xbe])
+        func appendWord(_ value: Int) {
+            withUnsafeBytes(of: UInt32(value).bigEndian) { fat.append(contentsOf: $0) }
+        }
+        [1, cpu, 0, 28, fixture.count, 0].forEach(appendWord)
+        fat.append(fixture)
+        check((try? PDFPageMetadata.verify(fat, cpu: cpu)) == true, "Valid universal binary rejected")
+        let other = cpu == CPU_TYPE_ARM64 ? CPU_TYPE_X86_64 : CPU_TYPE_ARM64
+        check((try? PDFPageMetadata.verify(fat, cpu: Int(other))) == nil, "Accepted mismatched CPU")
+        fat.replaceSubrange(16..<20, with: [255, 255, 255, 255])
+        check((try? PDFPageMetadata.verify(fat, cpu: cpu)) == nil, "Accepted invalid slice offset")
+        print("PASS: page class, KVC fields and method signatures, optional loader, universal and malformed images")
+    }
+
     static func main() throws {
+        try checkHostProbe()
         checkInput()
         checkContactPositions()
         if #available(macOS 13.0, *) { try checkPreview() }

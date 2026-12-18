@@ -54,6 +54,9 @@ function jobFor(world, doc, pageIndex, pin) {
 function pagedFixture() {
   const {world, study, host} = documentFixture();
   world.inkApp = () => ({appVersion:'5.0.3'});
+  const proof = {schema:1, status:'verified', version:'5.0.3', build:'50301', reload:true};
+  world.INK_PANES = {doc:{host, inputView:host, nativeStrokeCapability:true, nativeHost:proof}};
+  world.inkIsPencilDrawing = x => !!x;
   const rect = (x, y, width, height) => ({x, y, width, height});
   const innerBounds = rect(0, 0, 300, 700);
   function page(index, x) {
@@ -107,7 +110,7 @@ function pagedFixture() {
   }
   wire(host);
   const discover = () => world.inkFindDoc(study);
-  return {world, study, host, rect, left, right, discover};
+  return {world, study, host, rect, left, right, discover, proof};
 }
 
 test('native preview scale follows the pen-down PDF page through independent facing-page zooms', () => {
@@ -217,7 +220,7 @@ test('paged pen, rear eraser and undo keep the physical-contact layer through ac
   for (const name of ['50-ops', '55-native-map', '58-native-eraser', '58-native-history']) {
     vm.runInContext(fs.readFileSync(new URL('../addon/src/' + name + '.js', import.meta.url), 'utf8'), world);
   }
-  const ui = {surface:'doc', topicId:'topic', host, inputView:host, nativeEraseCapability:true};
+  const ui = {...world.INK_PANES.doc, surface:'doc', topicId:'topic', host, inputView:host, nativeEraseCapability:true};
   world.INK_PANES = {doc:ui}; world.INK_STORE = {topicId:'topic'};
   world.NSSet = {setWithObject:value => ({containsObject:v => v === value})};
   world.inkFindViews = () => {
@@ -312,14 +315,15 @@ test('a segment with a live native index is validated independently of its physi
   assert.throws(() => world.inkNativeDocPage(native.doc, {a:'page:fixture:16'}), /cannot be identified/);
 });
 
-for (const version of ['5.0.3', '5.0.4']) test(version + ' waits for its own page loader and requests one refresh only on a clean idle canvas', () => {
-  const {world, left, host, discover} = pagedFixture();
+for (const version of ['5.0.3', '5.0.4', '5.0.5', '5.11.8']) test(version + ' waits for its own page loader and requests one refresh only on a clean idle canvas', () => {
+  const {world, left, host, discover, proof} = pagedFixture();
+  proof.version = version;
   world.inkApp = () => ({appVersion:version});
   vm.runInContext(fs.readFileSync(new URL('../addon/src/55-native-map.js', import.meta.url), 'utf8'), world);
   const doc = discover(), row = world.inkDocPlaces(doc)['page:fixture:18'];
   const pin = world.inkPagedWritingTarget(doc, row), job = jobFor(world, doc, 18, pin);
   job.stroke.id = 'pending';
-  const ui = {surface:'doc', host, topicId:'topic', nativeStrokeCapability:true,
+  const ui = {surface:'doc', host, topicId:'topic', nativeStrokeCapability:true, nativeHost:proof,
     nativeOrder:['pending'], nativeStrokes:{pending:job}};
   world.INK_PANES = {doc:ui}; world.INK_CLOSING = null;
   world.inkFindViews = () => ({doc:discover(), topicId:'topic'});
@@ -354,13 +358,20 @@ for (const version of ['5.0.3', '5.0.4']) test(version + ' waits for its own pag
 });
 
 test('5.0.4 verifies the loaded ivars and reloads an idle slot before contact, never guessing after a host update', () => {
-  const {world, left, host, discover} = pagedFixture();
-  const ui = {host, nativeStrokeCapability:true};
+  const {world, left, right, host, discover, proof} = pagedFixture();
+  const ui = world.INK_PANES.doc;
+  proof.version = '5.0.4';
+  for (const file of ['55-native-map', '59-native-health']) {
+    vm.runInContext(fs.readFileSync(new URL('../addon/src/' + file + '.js', import.meta.url), 'utf8'), world);
+  }
+  left.canvas.performSelector = right.canvas.performSelector = () => ({});
+  Object.assign(ui, {surface:'doc', md5:'fixture', nativeBridgeBuild:true, ready:true});
+  world.INK_VERSION = '0.5.33';
   let now = 1000, loads = 0, warnings = 0, version = '5.0.4';
   world.inkApp = () => ({appVersion:version});
   world.INK_CLOSING = null;
   world.Date = {now:() => now};
-  world.inkHud = () => { warnings++; };
+  world.inkCall = (_, payload) => { if (payload.code) warnings++; };
   world.UIControl = {new: () => ({
     addTargetActionForControlEvents(slot, action) {
       assert.equal(slot, left.slot);
@@ -368,7 +379,7 @@ test('5.0.4 verifies the loaded ivars and reloads an idle slot before contact, n
     },
     sendActionsForControlEvents() { loads++; }
   })};
-  const tick = () => { world.inkPreflightPagedWriting(ui, discover()); now += 500; };
+  const tick = () => { world.inkCheckNativeHealth(ui, {doc:discover()}); now += 500; };
   // Only the snapshot methods and loader respond as selectors on the Mac.
   // bookSketchLoaded and mn_writingLoadedTarget are KVC-readable ivars.
   tick(); tick();
@@ -408,6 +419,110 @@ test('document handwriting discovery requires one dedicated canvas and page-cont
   assert.equal(world.inkFindDoc(study), null);
   duplicate.scroll.hidden = true;
   assert.equal(world.inkFindDoc(study).handwriting, native.scroll);
+});
+
+function healthFixture() {
+  const f = pagedFixture(), w = f.world, ui = w.INK_PANES.doc;
+  const events = [], clipboard = {}, writes = [];
+  let now = 0;
+  Object.assign(ui, {surface:'doc', topicId:'private study', md5:'fixture', nativeBridgeBuild:true, ready:true});
+  for (const file of ['54-pencilkit', '55-native-map', '59-native-health']) {
+    vm.runInContext(fs.readFileSync(new URL('../addon/src/' + file + '.js', import.meta.url), 'utf8'), w);
+  }
+  Object.assign(w, {
+    INK_VERSION:'0.5.33', INK_CLOSING:null, inkHud() {}, Date:{now:() => now},
+    inkApp:() => ({appVersion:'5.1.7'}),
+    UIPasteboard:{generalPasteboard:() => clipboard},
+    inkCall(method, value) { assert.equal(method, 'nativeHealth'); events.push(value); }
+  });
+  Object.assign(f.proof, {version:'5.1.7', build:'51701', bridge:'0.5.33'});
+  for (const p of [f.left, f.right]) {
+    p.canvas.performSelector = sel => sel === 'drawing' ? {toString:() => '[object PKDrawing]'} : null;
+    p.canvas.performSelectorWithObject = (...args) => writes.push(args);
+    p.canvas.respondsToSelector = sel => ['drawing','setDrawing:'].includes(sel);
+  }
+  function tick(ms = 500) {
+    now += ms;
+    w.inkCheckNativeHealth(ui, {topicId:ui.topicId, doc:f.discover()});
+    assert.equal(writes.length, 0);
+    return ui.healthCode;
+  }
+  return {...f, tick, ui, events, clipboard};
+}
+
+test('compatible new releases can bind both spread pages after the live probe, without a version list or a write', () => {
+  const {world:w, left, right, proof, tick, discover, events} = healthFixture();
+  proof.status = 'checking';
+  assert.equal(tick(), 'checking');
+  proof.status = 'verified';
+  proof.reload = false; // The optional loader can disappear without disabling a valid canvas.
+  for (const p of [left, right]) {
+    delete p.slot.respondsToSelector;
+    const doc = discover(), row = w.inkDocPlaces(doc)['page:fixture:' + p.slot.index];
+    const job = jobFor(w, doc, p.slot.index, w.inkPagedWritingTarget(doc, row));
+    w.inkBindNativeDocStroke(job, doc);
+    assert.equal(job.canvas, p.canvas);
+    assert.equal(w.inkPageSupportsSelector(p.slot, 'loadBookSketch'), false);
+  }
+  assert.equal(tick(), '');
+  assert.equal(tick(), '');
+  assert.deepEqual(events.map(e => e.code), ['checking','']);
+});
+
+test('incompatible, incomplete or stale metadata cannot authorize private methods even if the selector still exists', () => {
+  for (const change of [{version:'5.1.6'}, {build:''}, {schema:2}, {status:'changed'}, {status:'absent'},
+    {status:'incompatible'}, {status:'ambiguous'}, {status:'unavailable'}]) {
+    const {world:w, left, proof, tick, discover, events} = healthFixture();
+    let invoked = 0;
+    left.slot.valueForKey = left.slot.performSelector = () => { invoked++; };
+    Object.assign(proof, change);
+    assert.equal(tick(), 'host');
+    tick(9000);
+    const doc = discover(), row = w.inkDocPlaces(doc)['page:fixture:18'];
+    assert.equal(w.inkPagedWritingTarget(doc, row), null);
+    assert.equal(w.inkPagedLoadedTarget(doc, row), null);
+    assert.equal(invoked, 0);
+    assert.deepEqual(events.map(e => e.code), ['host']);
+  }
+});
+
+test('self-test catches unidentifiable PDF, missing attachment, wrong layer and unreadable drawing before the first mark', () => {
+  for (const [code, change] of [
+    ['layout', p => { p.slot.index = -1; }],
+    ['page', p => { p.attachment.hidden = true; }],
+    ['page', p => { p.target.topicid = ''; }],
+    ['layer', p => { p.binding.target = {...p.target, storagePage:73}; }],
+    ['drawing', p => { p.canvas.respondsToSelector = s => s !== 'setDrawing:'; }],
+    ['drawing', p => { p.canvas.performSelector = () => ({}); }],
+    ['drawing', p => { p.canvas.performSelector = () => { throw Error('private path'); }; }]
+  ]) {
+    const {tick, left, ui, events, world:w, clipboard} = healthFixture();
+    assert.equal(tick(), '');
+    change(left);
+    assert.equal(tick(), ''); // Give normal page turns time to settle.
+    assert.equal(tick(3000), code);
+    assert.equal(tick(60000), code);
+    assert.equal(events.length, 2);
+    assert.equal(clipboard.string, undefined);
+    ui.nativeHost.bridge = 'private path';
+    w.inkCopyNativeHealth(ui);
+    assert.match(clipboard.string, /MarginNote 5\.1\.7 \(51701\).*MN Ink 0\.5\.33.*Bridge \?/);
+    assert.doesNotMatch(clipboard.string, /private|fixture|source-book|topic|article|review/i);
+  }
+});
+
+test('transient issues clear automatically without clearing an incident on the same pane', () => {
+  const {tick, ui, left} = healthFixture();
+  ui.recoveryHealth = 'uncertain';
+  assert.equal(tick(), 'uncertain');
+  left.state.loadInFlight = true;
+  tick(); assert.equal(tick(3000), 'layer');
+  left.state.loadInFlight = false;
+  assert.equal(tick(), 'uncertain');
+  ui.nativeStrokeCapability = false;
+  tick(); assert.equal(tick(3000), 'bridge');
+  ui.nativeStrokeCapability = true;
+  assert.equal(tick(), 'uncertain');
 });
 
 test('both visible page anchors bind across handwriting activation with preserved ink dimensions, force and angles', () => {

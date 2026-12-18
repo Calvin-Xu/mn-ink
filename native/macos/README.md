@@ -62,6 +62,16 @@ Each native stroke stores its color, effective opacity, per-point nib dimensions
 
 For a very long stroke the live view can switch to its local outline after 4,096 samples. Saving uses a separate budget. A highlighter crossing uses the underlying native ink for live blending when a verified nearby set of strokes or a recent matching drawing is available and the region fits the rendering budget. Otherwise the crossing’s color can change when PencilKit renders the saved drawing.
 
+## After a MarginNote update
+
+Install the 0.5.33 or newer pair together. The [bridge](HostProbe.swift) checks the running app when it starts or changes, including when the toolbar is closed. It verifies the running executable against its signature and reads the Objective-C declarations for the exact PDF page class, page index, loaded flag, layer reference and snapshot methods. The idle page loader is optional. The check runs locally and needs no developer tools at runtime. A changed interface, an unfamiliar executable format or multiple running copies can prevent verification. If the app updated while open, quit and reopen MarginNote.
+
+The [extension](../../addon/src/59-native-health.js) checks each open pane. For paged PDFs it verifies visible segments, page geometry and the selected and loaded handwriting destinations, including the backing storage of linked documents. Continuous PDFs and mind maps use their live canvas and coordinates. Each check reads a PencilKit drawing without inserting marks or serializing the whole layer. The writer checks the actual destination again and compares the drawing just before saving. It reads the result back after assignment. These local checks cannot confirm iCloud delivery.
+
+If a check keeps failing, the affected pane shows **Native pen and eraser paused**. The other pane can keep working. When verification succeeds the warning clears automatically. **Local ink only** and **Native save unconfirmed** concern earlier marks. Check the originals before rewriting. A new successful stroke cannot confirm an old one.
+
+While the bridge runs, an orange triangle in its menu bar slot signals a compatibility or save problem. The menu shows the versions and the current check result. Choose **Copy Compatibility Report** there or **Copy report** on the warning and include the text when asking for a fix. Reports contain version numbers and check status. They omit document names, file paths, identifiers, pen data, raw errors and keys. Nothing is sent automatically. The bridge can check the PDF interface on its own. It needs a connected extension to check an open canvas. If MarginNote disables extensions entirely, check that MN Ink is still enabled.
+
 ## Troubleshooting
 
 | Symptom | What to check |
@@ -73,7 +83,7 @@ For a very long stroke the live view can switch to its local outline after 4,096
 
 ### Large drawings, recovery and undo
 
-**A local-only warning means the Mac kept recovery data.** The count can include previous sessions. On MarginNote 5.0.3 and 5.0.4, MN Ink checks that a paged PDF has loaded the requested document, page, handwriting layer and backing storage. It asks an idle page to refresh a stale binding. Done allows queued strokes a short grace period and waits for active transfers to finish.
+**A local-only warning means a native save was not confirmed.** The count can include previous sessions. MN Ink asks an idle page to refresh a stale binding only when the stock loader has been verified and the canvas has no pending edits. Done allows queued strokes a short grace period and waits for active transfers to finish.
 
 With the paired Mac builds from 0.5.32, an unchanged local PDF stroke with a recorded paged destination can be recovered when that page and layer are visible again. MN Ink checks the saved add-on record against the live study and asks the bridge to compare the path, brush, pressure, tilt and texture seed with the native drawing. It appends only a missing stroke and verifies the drawing before removing the add-on copy. A changed native drawing forces another check. A matching existing stroke needs no second insertion.
 

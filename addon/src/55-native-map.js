@@ -261,15 +261,23 @@ function inkRestoreNativeBackups(store) {
 // An older journal contains only a notebook ID. A notebook can contain
 // several focused maps, so reopening one cannot identify the original canvas.
 function inkReportNativeRecovery(ui) {
-  var records = inkNativeBackups(ui.topicId), local = 0, uncertain = 0;
+  var records = inkNativeBackups(ui.topicId), local = 0, uncertain = 0, issue = '';
   Object.keys(records).forEach(function (id) {
-    var page = INK_PANES[records[id].stroke && /^page:/.test(records[id].stroke.a) ? 'doc' : 'map'];
+    var entry = records[id], pane = entry.stroke && /^page:/.test(entry.stroke.a) ? 'doc' : 'map';
+    var page = INK_PANES[pane];
     if (page && page.nativeStrokes && page.nativeStrokes[id]) return;
-    if (records[id].state === 'local' && records[id].writingTarget && INK_PANES.doc)
+    if (entry.state === 'local' && entry.writingTarget && INK_PANES.doc)
       INK_PANES.doc.checkRecovery = true;
-    if (records[id].state === 'local' || records[id].state === 'pending') local++;
-    if (records[id].state === 'inserting') uncertain++;
+    if (entry.state === 'local' || entry.state === 'pending') {
+      local++;
+      if (pane === ui.surface && !issue) issue = 'local';
+    }
+    if (entry.state === 'inserting') {
+      uncertain++;
+      if (pane === ui.surface) issue = 'uncertain';
+    }
   });
+  ui.recoveryHealth = issue;
   var counts = local + '/' + uncertain;
   if (ui.nativeRecoveryCounts === counts) return;
   ui.nativeRecoveryCounts = counts;
@@ -290,9 +298,11 @@ function inkFallbackNativeStroke(ui, job, reason) {
     return;
   }
   if (job.eraser) {
+    ui.saveHealth = 'save';
     inkHud(ui.addon, '擦除未完成 · Native erase could not be completed. ' + (reason || ''), 4);
     return;
   }
+  if (ui.recoveryHealth !== 'uncertain') ui.recoveryHealth = 'local';
   if (INK_STORE && INK_STORE.topicId === ui.topicId) {
     if (!INK_STORE.byId[job.stroke.id]) {
       inkUnrenderStroke(job.stroke.id);
@@ -340,7 +350,12 @@ function inkDrainNativeStrokes(ui) {
 
 
 function inkGetNativeDrawing(canvas) {
-  return canvas.performSelector('drawing');
+  if (!canvas || !canvas.window || typeof canvas.performSelector !== 'function' ||
+      typeof canvas.performSelectorWithObject !== 'function') return null;
+  if (typeof canvas.respondsToSelector === 'function' &&
+      (!canvas.respondsToSelector('drawing') || !canvas.respondsToSelector('setDrawing:'))) return null;
+  var drawing = canvas.performSelector('drawing');
+  return drawing && inkIsPencilDrawing(drawing) ? drawing : null;
 }
 
 function inkActiveNativeJob(ui, job) {

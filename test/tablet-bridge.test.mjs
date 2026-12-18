@@ -57,6 +57,25 @@ function fixture() {
     disconnect: () => peer.onclose(), reset: () => message({ reset: true }) };
 }
 
+test('async host changes retain negotiated drawing capabilities and disconnect revokes the proof', () => {
+  const {window:w, message, sent, disconnect} = fixture(), changes = [];
+  w.mnInkNativeStrokeCapability = (...args) => changes.push(args);
+  message({ready:true, mapTransfer:true, nativeErase:true, nativeDelta:true, nativeCompare:true,
+    nativePatch:true, canonicalLimit:1024, host:{schema:1, status:'checking'}});
+  assert.equal(w.mnTabletHost().status, 'checking');
+  message({host:{schema:1, status:'verified', version:'5.0.5'}});
+  assert.deepEqual(changes.at(-1).slice(0, 5), [true,true,true,1024,true]);
+  assert.equal(changes.at(-1)[5].status, 'verified');
+  w.mnInkSendHealth('layer');
+  assert.deepEqual(sent.pop(), {nativeHealth:'layer', addon:'__INK_VERSION__'});
+  disconnect();
+  assert.equal(w.mnTabletHost(), null);
+  assert.equal(changes.at(-1)[5], null);
+  assert.equal(changes.at(-1)[0], false);
+  w.mnInkSendHealth('local');
+  assert.equal(sent.length, 0);
+});
+
 test('a paired helper distinguishes permission from event tap availability and supports old status packets', () => {
   const { window, message } = fixture();
   message({ monitoring: false, inputMonitoringGranted: false });

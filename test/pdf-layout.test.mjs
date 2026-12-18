@@ -208,6 +208,8 @@ test('segment index reads box native scalars and reject the native not-found sen
 test('MarginNote 5.0.3 page wrappers expose KVC through the object bridge without selector introspection', () => {
   const {world} = documentLayout();
   world.inkApp = () => ({appVersion: '5.0.3'});
+  world.INK_PANES = {doc: {nativeStrokeCapability:true,
+    nativeHost:{schema:1, status:'verified', version:'5.0.3', build:'50301'}}};
   const slot = view('PDFPageScrollView', 864, 0, 864, 1054);
   let calls = 0, result = 0;
   slot.performSelectorWithObject = (selector, key) => {

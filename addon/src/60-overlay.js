@@ -743,6 +743,8 @@ function inkHandleMsg(views, m) {
     }
     case 'nativeStrokeCapability':
       INK_UI.nativeStrokeCapability = m.enabled === true && INK_UI.macHost;
+      INK_UI.nativeHost = INK_UI.nativeStrokeCapability && m.host && m.host.schema === 1 ? m.host : null;
+      INK_UI.healthCode = null; // Report again after a reconnect or probe change.
       INK_UI.nativePatchCapability = INK_UI.nativeStrokeCapability && Number.isSafeInteger(m.canonicalLimit) && m.canonicalLimit > 0 ? m.canonicalLimit : 0;
       INK_UI.nativeDeltaCapability = INK_UI.nativeStrokeCapability && m.nativeDelta === true;
       INK_UI.nativeCompareCapability = !!INK_UI.nativePatchCapability && m.nativeCompare === true;
@@ -762,6 +764,10 @@ function inkHandleMsg(views, m) {
         inkForgetBridgeToken(INK_UI);
         if (INK_UI.nativeInFlight) inkFailMapStream(INK_UI, INK_UI.nativeInFlight, 'The tablet bridge disconnected.');
       }
+      inkCheckNativeHealth(INK_UI, views);
+      break;
+    case 'copyNativeHealth':
+      inkCopyNativeHealth(INK_UI);
       break;
     case 'mapTransfer':
       inkReceiveMapTransfer(INK_UI, m);

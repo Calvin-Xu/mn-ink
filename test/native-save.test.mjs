@@ -108,6 +108,7 @@ function fixture(zoom = 1, factor = 1) {
     'src/58-native-byte-history.js',
     'src/58-native-history.js',
     'src/59-native-recovery.js',
+    'src/59-native-health.js',
     'src/60-overlay.js',
     'src/70-life.js'
   ]) {
@@ -384,6 +385,22 @@ function eraserFixture(onPDF = false, rear = true) {
   const end = (overrides = {}) => f.w.inkEndNativeEraser(ui, views, {g:packet.g,rear,...overrides});
   return {f,pdf,ui,views,canvas,collect,end,scrollBy:value => { shift += value; }};
 }
+
+test('continuous PDF and map self-tests check the live canvas without archiving or editing a drawing', () => {
+  const f = fixture(), {w, ui, views, scroll} = f, pdf = addPDF(f);
+  assert.equal(w.inkNativeReadiness(ui, views), '');
+  assert.equal(w.inkNativeReadiness(pdf.ui, views), '');
+  pdf.handwriting.respondsToSelector = key => key !== 'setDrawing:';
+  assert.equal(w.inkNativeReadiness(pdf.ui, views), 'drawing');
+  assert.equal(w.inkNativeReadiness(ui, views), '');
+  scroll.native = {};
+  assert.equal(w.inkNativeReadiness(ui, views), 'drawing');
+  delete pdf.doc.handwriting;
+  assert.equal(w.inkNativeReadiness(pdf.ui, views), 'page');
+  assert.equal(w.inkNativeReadiness(ui, {...views, topicId:'other'}), 'map');
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.archiveReads, []);
+});
 
 for (const rear of [true,false]) {
   const tool = rear ? 'rear-tip' : 'toolbar';
@@ -1205,6 +1222,7 @@ test('an unconfirmed setter result is never retried, even if it appears to have 
   f.scroll.performSelectorWithObject = () => {};
   f.reply(f.calls[0]);
   assert.equal(f.backup()[s.id].state, 'inserting');
+  assert.equal(f.ui.recoveryHealth, 'uncertain');
   assert.equal(f.ui.nativeRetryTimer, undefined);
   assert.equal(f.store.byId[s.id], undefined);
   f.w.inkRestoreNativeBackups(f.store);

@@ -465,19 +465,27 @@ function inkMapPlaces(ctx) {
   return map;
 }
 
-// These PDFPageScrollView versions expose the same boxed index, two loaded
-// layer ivars and void loader. Unknown versions must prove each capability.
-function inkKnownPDFPageHost() {
-  return typeof inkApp === 'function' && /^5\.0\.[34]$/.test(String(inkApp().appVersion));
+// Scope private fields to a live paired page. The helper verifies the running
+// executable and Objective-C types. A marketing version alone proves nothing.
+function inkCheckedPDFHost() {
+  var ui = typeof INK_PANES !== 'undefined' && INK_PANES.doc;
+  var proof = ui && ui.nativeStrokeCapability && ui.nativeHost;
+  return proof && proof.schema === 1 && proof.status === 'verified' &&
+    typeof proof.version === 'string' && /^\d+(?:\.\d+){1,3}$/.test(proof.version) &&
+    typeof proof.build === 'string' && /^\d+(?:\.\d+){0,3}$/.test(proof.build) &&
+    proof.version === String(inkApp().appVersion) ? proof : null;
 }
 
-// Some JSB versions omit selector introspection on UIView wrappers. In that
-// case use only selectors verified on this exact host class and app version.
+// A selector's presence does not establish the return type for performSelector.
+// Only index can also use normal getter introspection alone (KVC boxes it).
 function inkPageSupportsSelector(page, selector) {
   if (inkClassName(page) !== 'PDFPageScrollView') return false;
+  var proof = inkCheckedPDFHost();
+  if (selector !== 'index' && !proof) return false;
+  if (selector === 'loadBookSketch' && proof.reload !== true) return false;
   if (typeof page.respondsToSelector === 'function') return !!page.respondsToSelector(selector);
   if (typeof page.methodSignatureForSelector === 'function') return !!page.methodSignatureForSelector(selector);
-  return inkKnownPDFPageHost();
+  return !!proof;
 }
 
 // PDFPageScrollView.index is the reader's segment index (including split PDF
@@ -535,10 +543,8 @@ function inkPagedLoadedTarget(doc, row) {
     if (!inkPageSupportsSelector(slot, 'mn_writingStateSnapshot')) return null;
     var state = slot.performSelector('mn_writingStateSnapshot');
     if (!state || state.loadInFlight !== false || state.pencilCanvas !== true) return null;
-    var known = inkKnownPDFPageHost();
     function read(key) {
       if (slot[key] !== undefined && typeof slot[key] !== 'function') return slot[key];
-      if (!known && !inkPageSupportsSelector(slot, key)) return null;
       return typeof slot.valueForKey === 'function' ? slot.valueForKey(key) :
         slot.performSelectorWithObject('valueForKey:', key);
     }
@@ -551,12 +557,12 @@ function inkPagedLoadedTarget(doc, row) {
 // Use the stock page loader on an idle slot. The selector returns void; send
 // it as a UIKit action instead of passing it through an object-returning ABI.
 function inkReloadPagedTarget(doc, job) {
-  if (!doc.paged || !job.docTarget || !job.docTarget.writingTarget || typeof UIControl === 'undefined' ||
-      !inkKnownPDFPageHost()) return false;
+  if (!doc.paged || !job.docTarget || !job.docTarget.writingTarget || typeof UIControl === 'undefined') return false;
   try {
     var row = inkNativeDocPage(doc, job.stroke), e = row.entry;
     if (!e || !e.hw || inkPagedWritingTarget(doc, row) !== job.docTarget.writingTarget ||
-        !inkPageSupportsSelector(e.slot, 'loadBookSketch')) return false;
+        !inkPageSupportsSelector(e.slot, 'loadBookSketch') ||
+        !inkPageSupportsSelector(e.slot, 'mn_writingStateSnapshot')) return false;
     var state = e.slot.performSelector('mn_writingStateSnapshot');
     if (!state || state.pencilCanvas !== true || state.dirty !== false || state.loadInFlight !== false ||
         state.saveInFlight !== false || state.toolInUse !== false) return false;
@@ -572,27 +578,28 @@ function inkReloadPagedTarget(doc, job) {
 // Look for an idle slot before the first pen-down. The writer still verifies
 // the selected target independently at contact, bind and commit.
 function inkPreflightPagedWriting(ui, doc) {
-  if (!doc || !doc.paged || doc.host !== ui.host || !ui.nativeStrokeCapability ||
-      ui.nativeOrder && ui.nativeOrder.length || ui.nativeEraserGesture || INK_CLOSING) return;
+  if (!inkCheckedPDFHost()) return ui.nativeHost && ui.nativeHost.status === 'checking' ? 'checking' : 'host';
   var places = inkDocPlaces(doc), now = Date.now(), pending = {};
-  Object.keys(places).forEach(function (key) {
+  var keys = Object.keys(places), failure = keys.length ? '' : 'layout';
+  keys.forEach(function (key) {
     var row = places[key], slot = row.entry && row.entry.slot;
-    if (!slot || !row.entry.hw) return;
+    if (!slot || !row.entry.hw) { failure = 'page'; return; }
     var target = inkPagedWritingTarget(doc, row);
-    if (target && target === inkPagedLoadedTarget(doc, row)) return;
+    if (!target) { failure = 'page'; return; }
+    if (target === inkPagedLoadedTarget(doc, row)) {
+      if (!inkPreflightDocPage(doc, key, target)) failure = 'drawing';
+      return;
+    }
     var check = ui.pageChecks && ui.pageChecks[key];
     if (!check || check.slot !== slot || check.docTarget.writingTarget !== target)
       check = {slot:slot, stroke:{a:key}, docTarget:{writingTarget:target}, since:now};
     pending[key] = check;
-    if (target && !check.layerRefreshRequested && now - check.since >= 400)
+    if (!check.layerRefreshRequested && now - check.since >= 400)
       inkReloadPagedTarget(doc, check);
-    if (!ui.layerWarning && now - check.since >= (inkKnownPDFPageHost() ? 3000 : 500)) {
-      ui.layerWarning = true;
-      inkHud(ui.addon, 'MN Ink cannot verify this PDF layer. Native saving is unavailable until it loads.', 8);
-    }
+    failure = failure || 'layer';
   });
   ui.pageChecks = pending;
-  if (!Object.keys(pending).length) ui.layerWarning = false;
+  return failure;
 }
 
 function inkDocPlacement(f) {

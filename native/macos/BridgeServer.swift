@@ -3,10 +3,41 @@ import Network
 import PencilKit
 
 final class BridgeServer {
+    // Only fixed codes cross back from WebKit. Never forward a document name,
+    // drawing, raw error, path or any other free text to the status menu.
+    enum Health: String, CaseIterable, Decodable {
+        case uncertain, local, save, host, bridge, drawing, layer, page, layout, map, checking
+        case healthy = ""
+
+        var reason: String {
+            switch self {
+            case .uncertain: return "Native save unconfirmed. Check in MarginNote before rewriting."
+            case .local: return "Local ink needs review. Check the original page or map."
+            case .save: return "Native save failed. Check your last stroke."
+            case .host: return "Paged PDF interface could not be verified."
+            case .bridge: return "Check the paired bridge and extension."
+            case .drawing: return "PencilKit drawing unavailable."
+            case .layer: return "PDF handwriting layer did not load."
+            case .page: return "PDF destination could not be verified."
+            case .layout: return "PDF layout could not be verified."
+            case .map: return "Mind map handwriting canvas unavailable."
+            case .checking: return "Checking native handwriting…"
+            case .healthy: return "Native handwriting checks passed"
+            }
+        }
+    }
+
+    struct HealthReport: Decodable, Equatable {
+        let nativeHealth: Health
+        let addon: String
+        var valid: Bool { addon.range(of: #"\A[0-9]{1,6}(\.[0-9]{1,6}){1,3}\z"#, options: .regularExpression) != nil }
+    }
+
     private final class Peer {
         let id = UUID()
         let connection: NWConnection
         var authenticated = false
+        var health: HealthReport?
         var pendingWrites = 0
         var pendingPreview = false
         var markerBackdrop: NativePenPreview.Backdrop? // Owned by previewQueue.
@@ -30,6 +61,31 @@ final class BridgeServer {
     var onReady: (() -> Void)?
     var boundPort: UInt16? { listener.port?.rawValue }
     var onClientChange: ((Int) -> Void)?
+    var onHealthChange: ((HealthReport?) -> Void)?
+    var checkedPanes: Int { peers.values.filter { $0.authenticated && $0.health != nil }.count }
+    private var host: [String: Any]?
+
+    func setHost(_ host: [String: Any]) {
+        self.host = host
+        guard let data = try? JSONSerialization.data(withJSONObject: ["host": host]) else { return }
+        for peer in Array(peers.values) where peer.authenticated {
+            peer.health = nil
+            send(data, to: peer)
+        }
+        notifyHealth()
+    }
+
+    private func notifyHealth() {
+        // A healthy map must never dismiss the other pane's failure.
+        let reports = peers.values.compactMap(\.health)
+        for code in Health.allCases {
+            if let report = reports.first(where: { $0.nativeHealth == code }) {
+                onHealthChange?(report)
+                return
+            }
+        }
+        onHealthChange?(nil)
+    }
     var onFailure: ((NWError) -> Void)?
 
     init(port: UInt16, token: String) throws {
@@ -88,7 +144,7 @@ final class BridgeServer {
         guard peers.removeValue(forKey: ObjectIdentifier(peer)) != nil else { return }
         peer.connection.cancel()
         drawingQueue.async { self.transfers.disconnect(peer.id) }
-        if peer.authenticated { notifyClientCount() }
+        if peer.authenticated { notifyClientCount(); notifyHealth() }
     }
 
     private func notifyClientCount() {
@@ -137,6 +193,13 @@ final class BridgeServer {
             }
             if #available(macOS 27.0, *) { ready["nativeErase"] = true }
             var capabilities: [String: Any] = ready
+            capabilities["host"] = self.host
+            // A local paired diagnostic client can verify that every other
+            // connected view actually returned its check. No document details.
+            capabilities["paneChecks"] = self.peers.values.compactMap { other -> [String:String]? in
+                guard other !== peer, other.authenticated else { return nil }
+                return ["addon":other.health?.addon ?? "", "code":other.health?.nativeHealth.rawValue ?? "pending"]
+            }
             capabilities["nativePatch"] = true
             if #available(macOS 13.0, *) { capabilities["nativeCompare"] = true }
             capabilities["canonicalLimit"] = NativeMapTransfer.canonicalBudget
@@ -149,6 +212,12 @@ final class BridgeServer {
 
     private func handleDrawingRequest(_ data: Data, from peer: Peer) {
         guard data.count <= NativeHandwriting.wireLimit else { remove(peer); return }
+        if data.count <= 128, let report = try? JSONDecoder().decode(HealthReport.self, from: data), report.valid {
+            peer.health = report
+            notifyHealth()
+            read(from: peer)
+            return
+        }
         // Input decoding, file IO and PencilKit serialization run off the event-tap queue.
         drawingQueue.async {
             let envelope = try? JSONDecoder().decode(NativeHandwriting.Envelope.self, from: data)

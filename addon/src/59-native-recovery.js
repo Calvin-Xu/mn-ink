@@ -86,6 +86,8 @@ function inkRecoverPDFPage(ui, views) {
   ui.checkRecovery = !!waiting.length;
   ui.recoveryTargets = waiting.length ? waiting : null;
   if (ui.recoveryCount) {
+    inkReportNativeRecovery(ui);
+    ui.checkRecovery = !!waiting.length;
     inkHud(ui.addon, 'Verified ' + ui.recoveryCount + ' recovered PDF stroke(s) in native handwriting.', 4);
     ui.recoveryCount = 0;
   }

@@ -83,8 +83,12 @@ function inkFailMapStream(ui, job, error) {
   if (inkRetryNativeMerge(ui, job)) return;
   try {
     if (!job.submitted) inkFallbackNativeStroke(ui, job, String(error.message || error));
-    else if (job.eraser) inkHud(ui.addon, 'Native erase unconfirmed. Check the stroke in MarginNote.', 4);
-    else inkHud(ui.addon, '原生手写保存结果未确认 · Native save unconfirmed. Recovery copy kept.', 4);
+    else {
+      if (job.eraser) ui.saveHealth = 'uncertain';
+      else ui.recoveryHealth = 'uncertain';
+      inkHud(ui.addon, job.eraser ? 'Native erase unconfirmed. Check the stroke in MarginNote.' :
+        '原生手写保存结果未确认 · Native save unconfirmed. Recovery copy kept.', 4);
+    }
   } finally { inkEndNativeMerge(ui, job); }
 }
 

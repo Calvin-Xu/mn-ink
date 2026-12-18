@@ -102,7 +102,7 @@ private func builtPage(port: UInt16, token: String) throws -> String {
     let html = output.fileHandleForReading.readDataToEndOfFile()
     node.waitUntilExit()
     guard node.terminationStatus == 0 else { throw Failure("Could not assemble the paired test page") }
-    return String(decoding: html, as: UTF8.self)
+    return String(decoding: html, as: UTF8.self).replacingOccurrences(of: "__INK_VERSION__", with: "0.5.33")
 }
 
 private func evaluate(_ expression: String, in web: WKWebView) throws -> Any? {
@@ -159,6 +159,9 @@ private enum WebKitStrokeTest {
         defer { method_setImplementation(target, original) }
         let token = String(repeating: "a", count: 64)
         let server = try BridgeServer(port: 0, token: token)
+        var health: BridgeServer.HealthReport?
+        server.onHealthChange = { health = $0 }
+        server.setHost(["schema":1, "status":"checking"])
         var listening = false
         server.onReady = { listening = true }
         server.start()
@@ -187,6 +190,20 @@ private enum WebKitStrokeTest {
         try wait(until: { host.messages.contains { $0["t"] as? String == "ready" } }, for: "MN Ink page")
         try wait(until: { (try? evaluate("window.mnTabletBridgeState?.()", in: web)) as? String == "connected" },
                  for: "authenticated drawing page")
+        func reported(_ status: String) -> Bool {
+            host.messages.contains { ($0["host"] as? [String:Any])?["status"] as? String == status &&
+                $0["t"] as? String == "nativeStrokeCapability" && $0["enabled"] as? Bool == true }
+        }
+        try wait(until: { reported("checking") }, for: "host verification handshake")
+        server.setHost(["schema":1, "status":"incompatible"])
+        try wait(until: { reported("incompatible") }, for: "rejected updated host")
+        _ = try evaluate("ink.nativeHealth({code:'host'})", in:web)
+        try wait(until: { health?.nativeHealth == .host && health?.addon == "0.5.33" }, for: "bridge menu warning")
+        server.setHost(["schema":1, "status":"verified", "version":"5.1.7", "build":"51701", "reload":true])
+        try wait(until: { reported("verified") }, for: "verified updated host")
+        _ = try evaluate("ink.nativeHealth({code:''})", in:web)
+        try wait(until: { health?.nativeHealth == .healthy && server.checkedPanes == 1 }, for: "healthy pane")
+        print("PASS: paired WebKit host changes, rejection, warning and successful recheck")
         if #available(macOS 13.0, *) { try checkRecovery(in:web, host:host) }
         var input = TabletInput()
         var serial = 0

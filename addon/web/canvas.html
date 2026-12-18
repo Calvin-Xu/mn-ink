@@ -211,6 +211,26 @@
     font: 11px ui-monospace, monospace; box-shadow: var(--shadow);
   }
   #bar[hidden], #tabletReadout[hidden] { display: none; }
+  #nativeHealth {
+    position: fixed; z-index: 4; width: 350px; overflow: auto; overscroll-behavior: contain;
+    padding: 10px 12px; border: 1px solid #d48a23; border-radius: 13px; box-shadow: var(--shadow);
+    background: #fff6e2; color: #512f06; overflow-wrap: anywhere; line-height: 1.35;
+  }
+  #nativeHealth strong { display: flex; gap: 6px; align-items: center; font-size: 14px; }
+  #nativeHealth svg { width: 17px; height: 17px; flex: none; color: #ab5600; }
+  #nativeHealthReason { margin: 3px 0 6px; }
+  #nativeHealth footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+  #nativeHealthVersions { font-size: 11px; flex: 1 1 145px; text-wrap: balance; }
+  #nativeHealthCopy {
+    min-height: 30px; padding: 4px 9px; border: 0; border-radius: 8px;
+    background: #693900; color: #fff; font-weight: 600; font-size: 12px; cursor: pointer;
+  }
+  #nativeHealthCopy:active { opacity: 0.8; }
+  @media (prefers-color-scheme: dark) {
+    #nativeHealth { background: #402e15; color: #ffeaca; }
+    #nativeHealth svg { color: #ffc26c; }
+    #nativeHealthCopy { background: #ffcf86; color: #402200; }
+  }
 </style>
 </head>
 <body>
@@ -226,6 +246,22 @@
 <div id="pastebar" class="float"><button id="pasteBtn">粘贴</button></div>
 <div id="toast"></div>
 <output id="tabletReadout" aria-live="off" hidden></output>
+<aside id="nativeHealth" hidden>
+  <div role="alert">
+    <strong>
+      <svg viewBox="0 0 20 20" aria-hidden="true">
+        <path fill="currentColor" d="M8.5 2a1.7 1.7 0 0 1 3 0l8 14a1.7 1.7 0 0 1-1.5 2.5H2A1.7 1.7 0 0 1 .5 16Z"/>
+        <path stroke="var(--pop)" stroke-width="2" stroke-linecap="round" d="M10 7v4m0 3.5v.1"/>
+      </svg>
+      <span id="nativeHealthTitle"></span>
+    </strong>
+    <div id="nativeHealthReason"></div>
+  </div>
+  <footer>
+    <span id="nativeHealthVersions"></span>
+    <button id="nativeHealthCopy"></button>
+  </footer>
+</aside>
 <script>
 'use strict';
 /*@@FREEHAND@@*/
@@ -1094,8 +1130,10 @@ window.mnInkNativeXY = function (pos) {
   return { x: (pos.u * r.winWidth - r.x) * W / r.width, y: (pos.v * r.winHeight - r.y) * H / r.height };
 };
 window.mnInkNativeInside = function (p) {
-  return !leavingPage && !document.hidden && p.x >= 0 && p.y >= 0 && p.x < W && p.y < H &&
-    document.elementFromPoint(p.x, p.y) === cv;
+  if (leavingPage || document.hidden || !(p.x >= 0 && p.y >= 0 && p.x < W && p.y < H)) return false;
+  var hit = document.elementFromPoint(p.x, p.y);
+  // A new warning appearing beneath the tip must not truncate a contact.
+  return hit === cv || (penId !== null && healthPanel.contains(hit));
 };
 window.mnInkNativeControl = function (p) {
   if (!p || leavingPage || document.hidden || penId !== null || touches.size || barDrag) return null;
@@ -1105,7 +1143,7 @@ window.mnInkNativeControl = function (p) {
   if (hit && hit.matches('input[type=range]:enabled') && hit.mnInkPreview && popover && popover.node.contains(hit)) return hit;
   if (!hit || hit.closest('input, textarea, select, [contenteditable]')) return null;
   var b = hit.closest('button:enabled');
-  return b && (b === nativeCopyButton || bar.contains(b) || (popover && popover.node.contains(b))) ? b : null;
+  return b && (b === nativeCopyButton || b === healthCopy || bar.contains(b) || (popover && popover.node.contains(b))) ? b : null;
 };
 window.mnInkNativeCheck = function (pos, inverted) {
   var p = window.mnInkNativeXY(pos);
@@ -1113,6 +1151,7 @@ window.mnInkNativeCheck = function (pos, inverted) {
   if (p.x < 0 || p.y < 0 || p.x >= W || p.y >= H) return 'outside active pane';
   if (!window.mnInkNativeInside(p)) return 'over a control';
   if (penId !== null || touches.size || leavingPage) return 'another pointer is active';
+  if (nativeToolPaused(inverted)) return 'native pen paused';
   if (!inverted && !activeSlot() && prefs.tool !== 'eraser' && prefs.tool !== 'shape' && prefs.tool !== 'lasso') return 'drawing tool inactive';
   return null;
 };
@@ -1283,6 +1322,7 @@ function beginDrawingContact(e, input) {
     if (pairedPanes) send({ t: 'paneUsed' });
     return;
   }
+  if (nativeToolPaused(input.inverted)) return;
   nativeContact = input.source === 'native';
   var rh = input.inverted ? null : rulerHit(x, y);
   if (rh && rh.kind !== 'edge') {
@@ -2208,7 +2248,7 @@ function safeVerticalArea() {
 }
 
 function layoutVerticalBar(position) {
-  if (!bar || dock() !== 'vertical') return;
+  if (!bar || dock() !== 'vertical') return layoutHealth();
   var safe = safeVerticalArea();
   bar.style.maxHeight = (safe.bottom - safe.top) + 'px';
   var fullStripHeight = toolStrip.clientHeight + (stripScroll.hidden ? 0 : stripScroll.offsetHeight + 1);
@@ -2219,13 +2259,84 @@ function layoutVerticalBar(position) {
   var x = position ? position.x - 8 : prefs.barX * dx;
   var y = position ? position.y - safe.top : prefs.barY * dy;
   x = Math.max(0, Math.min(dx, x)); y = Math.max(0, Math.min(dy, y));
-  bar.style.left = Math.round(8 + x) + 'px';
+  // In a narrow split, a centered bar can leave too little room on either
+  // side for the warning. Temporarily clear one side without moving the saved dock.
+  var displayX = x;
+  if (healthCode && (!healthPaused || layersInfo.active === 'default') && Math.max(x, dx - x) < 184)
+    displayX = x < dx / 2 ? 0 : dx;
+  bar.style.left = Math.round(8 + displayX) + 'px';
   bar.style.top = Math.round(safe.top + y) + 'px';
   if (position) {
     if (dx) prefs.barX = x / dx;
     if (dy) prefs.barY = y / dy;
   }
+  layoutHealth();
 }
+
+// The warning belongs to the affected pane, even if its toolbar lives in the
+// other one. Clear MarginNote's controls and the movable MN Ink toolbar.
+var healthPanel = document.getElementById('nativeHealth'), healthCopy = document.getElementById('nativeHealthCopy');
+var healthCode = '', healthPaused = false;
+function layoutHealth() {
+  healthPanel.hidden = !healthCode || (healthPaused && layersInfo.active !== 'default');
+  if (healthPanel.hidden) return;
+  var safe = safeVerticalArea(), left = 8;
+  if (!bar.hidden) {
+    var b = bar.getBoundingClientRect();
+    if (dock() === 'top') safe.top = Math.max(safe.top, b.bottom + 8);
+    else if (dock() === 'bottom') safe.bottom = Math.min(safe.bottom, b.top - 8);
+    else if (b.left - left >= safe.right - b.right) safe.right = b.left - 8;
+    else left = b.right + 8;
+  }
+  healthPanel.style.left = left + 'px';
+  healthPanel.style.top = safe.top + 'px';
+  healthPanel.style.maxWidth = Math.max(0, safe.right - left) + 'px';
+  healthPanel.style.maxHeight = Math.max(0, safe.bottom - safe.top) + 'px';
+}
+
+function nativeToolPaused(inverted) {
+  if (!healthPaused || layersInfo.active !== 'default' || (!inverted && mode)) return false;
+  var slot = activeSlot();
+  return inverted || prefs.tool === 'eraser' || (!!slot && !slot.vanish);
+}
+
+function setNativeHealth(o) {
+  if (!macToolbar) return;
+  var zh = /^zh/i.test(navigator.language);
+  function label(en, cn) { return zh ? cn : en; }
+  var reasons = {
+    checking: label('Wait for the handwriting check to finish.', '请等到原生笔迹检查完成。'),
+    bridge: label('Open MN Ink Tablet Bridge and check its menu bar icon.', '请打开 MN Ink Tablet Bridge，查看菜单栏图标。'),
+    host: label('Can’t verify this version of MarginNote. Copy the report for help.', '无法验证此版本的 MarginNote。请复制报告以寻求帮助。'),
+    layout: label('Can’t identify the PDF layout. Try a different page layout.', '无法识别 PDF 页面布局。请尝试切换布局。'),
+    page: label('Can’t identify the PDF page. Turn the page and return.', '无法确认 PDF 页码。请翻页后再返回。'),
+    layer: label('Can’t verify the handwriting layer. Check the active layer in MarginNote.', '无法确认手写图层。请检查 MarginNote 的当前手写图层。'),
+    drawing: label('Can’t read the native handwriting. Copy the report for help.', '无法读取原生笔迹。请复制报告以寻求帮助。'),
+    map: label('Can’t identify the mind map canvas. Reopen the map.', '无法确认脑图画布。请重新打开脑图。'),
+    save: label('Check the stroke in MarginNote before continuing.', '请先在 MarginNote 中检查笔迹，再继续书写。'),
+    uncertain: label('Check the stroke in MarginNote before rewriting it.', '请先在 MarginNote 中核对笔迹，避免重复书写。'),
+    local: label('Some strokes are only on this Mac. Copy the report for help.', '部分笔迹仅保存在这台 Mac 上。请复制报告以寻求帮助。')
+  };
+  healthCode = o && Object.prototype.hasOwnProperty.call(reasons, o.code) ? o.code : '';
+  healthPaused = !!healthCode && ['save', 'uncertain', 'local'].indexOf(healthCode) < 0;
+  if (healthCode) {
+    var title = healthPaused ? label('Native pen and eraser paused', '原生书写和擦除已暂停') :
+      healthCode === 'uncertain' ? label('Native save unconfirmed', '原生保存尚未确认') :
+      healthCode === 'local' ? label('Local ink only', '笔迹仅在本机') : label('Native save failed', '原生保存失败');
+    healthPanel.lang = zh ? 'zh' : 'en';
+    document.getElementById('nativeHealthTitle').textContent = title;
+    document.getElementById('nativeHealthReason').textContent = reasons[healthCode];
+    document.getElementById('nativeHealthVersions').textContent = o.versions || '';
+    healthCopy.textContent = label('Copy report', '复制报告');
+    healthCopy.title = o.report || '';
+  }
+  layoutVerticalBar();
+  if (popover) placePopover();
+  if (window.mnInkSendHealth) window.mnInkSendHealth(healthCode);
+}
+tap(healthCopy, function () {
+  if (!healthPanel.hidden) send({ t: 'copyNativeHealth' });
+});
 
 function savePlacement() {
   clearTimeout(prefsTimer);
@@ -3026,10 +3137,11 @@ function flatToPts(flat) {
   return out;
 }
 
-window.mnInkNativeStrokeCapability = function (enabled, nativeErase, nativeDelta, canonicalLimit, nativeCompare) {
+window.mnInkNativeStrokeCapability = function (enabled, nativeErase, nativeDelta, canonicalLimit, nativeCompare, host) {
   var message = { t: 'nativeStrokeCapability', enabled: enabled, nativeErase: nativeErase === true,
     nativeDelta: nativeDelta === true, canonicalLimit:canonicalLimit || 0 };
   if (nativeCompare === true) message.nativeCompare = true;
+  if (host) message.host = host;
   send(message);
 };
 window.mnInkTabletListening = function (listening, permission) {
@@ -3126,6 +3238,7 @@ window.MNInk = window.ink = {
     if (!visible) closePopover();
     bar.hidden = !visible;
     if (visible) renderBar();
+    else layoutHealth();
   },
   forgetDot: function (lid) {
     if (heldTap && heldTap.msg.lid === lid) {
@@ -3135,6 +3248,7 @@ window.MNInk = window.ink = {
   },
   drain: function () { send({ t: 'drained' }); },
   tabletDiagnostics: setTabletDiagnostics,
+  nativeHealth: setNativeHealth,
   eyedropMode: setEyedropMode,
   prefs: function (value) {
     var oldTool = prefs.tool, update = {};
@@ -3305,7 +3419,7 @@ send({ t: 'ready' });
 if (window.mnTabletCanTransferMap && window.mnTabletCanTransferMap())
   window.mnInkNativeStrokeCapability(true, window.mnTabletCanEraseNative && window.mnTabletCanEraseNative(),
     window.mnTabletCanEditStrokes && window.mnTabletCanEditStrokes(), window.mnTabletCanonicalLimit && window.mnTabletCanonicalLimit(),
-    window.mnTabletCanCompareNative && window.mnTabletCanCompareNative());
+    window.mnTabletCanCompareNative && window.mnTabletCanCompareNative(), window.mnTabletHost && window.mnTabletHost());
 </script>
 </body>
 </html>

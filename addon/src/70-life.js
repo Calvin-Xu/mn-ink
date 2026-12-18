@@ -59,11 +59,12 @@ function inkTick(addon) {
     inkPushCards(Object.assign({}, views, { active: views.map }), false);
   });
   if (INK_UI) inkGuardMNPen(addon, true, views);
-  var docPage = INK_PANES.doc;
-  if (docPage && docPage.addon === addon && INK_TICKS % 2 === 0) {
-    inkPreflightPagedWriting(docPage, views.doc);
-    if (docPage.checkRecovery) inkRecoverPDFPage(docPage, views);
-  }
+  if (INK_UI && INK_TICKS % 2 === 0) inkEachPage(function (ui) {
+    if (ui.addon !== addon) return;
+    inkCheckNativeHealth(ui, views);
+    if (ui.surface === 'doc' && ui.checkRecovery && !ui.healthBlock && ui.healthSince == null)
+      inkRecoverPDFPage(ui, views);
+  });
 }
 
 // ---- MarginNote's own tools ---------------------------------------------------

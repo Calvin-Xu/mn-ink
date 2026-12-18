@@ -55,6 +55,43 @@ function fixture() {
   return { host, live, events, writes, addon, doc, map, send, pane };
 }
 
+test('a new bridge handshake revokes stale host proof, refreshes the correct pane and never copies caller text', () => {
+  const {host:w, live, events, doc, map, send} = fixture();
+  const getViews = w.inkSync;
+  for (const part of ['40-render','59-native-health']) {
+    vm.runInContext(readFileSync(new URL('../addon/src/' + part + '.js', import.meta.url), 'utf8'), w);
+  }
+  const board = {};
+  Object.assign(w, {
+    INK_VERSION:'0.5.33', inkSync:getViews, inkFindViews:getViews,
+    inkApp:() => ({appVersion:'5.0.5'}), inkEnsureNativeSurface() {},
+    inkRememberNativeBridge() {}, inkReportNativeRecovery() {}, inkForgetBridgeToken() {},
+    UIPasteboard:{generalPasteboard:() => board}, inkHud() {}
+  });
+  live.doc.paged = doc.nativeBridgeBuild = map.nativeBridgeBuild = true;
+  const proof = {schema:1, status:'verified', version:'5.0.5', build:'50501', bridge:'0.5.33'};
+  const ready = {t:'nativeStrokeCapability', enabled:true, host:proof};
+  w.inkDocPlaces = () => ({one:{entry:{slot:{}, hw:{}}}});
+  w.inkPagedWritingTarget = w.inkPagedLoadedTarget = () => 'private layer ID';
+  w.inkPreflightDocPage = () => true;
+  send(doc, 1, ready);
+  assert.equal(w.inkCheckedPDFHost().build, '50501');
+  send(doc, 2, {...ready, host:{...proof,status:'incompatible'}});
+  assert.equal(w.inkCheckedPDFHost(), null);
+  send(map, 1, ready);
+  assert.equal(w.inkCheckedPDFHost(), null);
+  send(doc, 3, {t:'copyNativeHealth', report:'private layer ID'});
+  assert.match(board.string, /incompatible/);
+  assert.doesNotMatch(board.string, /private|pdf-A|notebook/);
+  send(doc, 4, ready);
+  send(doc, 5, {...ready, enabled:false});
+  assert.equal(w.inkCheckedPDFHost(), null);
+  send(doc, 6, ready);
+  const checks = events.filter(e => e.code.includes('ink.nativeHealth('))
+    .map(e => [e.to, JSON.parse(e.code.match(/nativeHealth\((.*)\)$/)[1]).code]);
+  assert.deepEqual(checks, ['', 'host', '', ''].map(code => [doc.pageId,code]));
+});
+
 test('opening the paired Mac toolbar wakes an absent helper once and honors a closed or connected session', () => {
   const {host, map, doc} = fixture();
   const timers = [], requests = [];

@@ -2,6 +2,12 @@
 
 For current installation and compatibility, see the [Mac tablet guide](native/macos/README.md). Versions through 0.5.1 describe the original MN Ink add-on.
 
+## v0.5.33 — 2026-12-17 · macOS tablet fork
+
+- Check the running MarginNote executable for the PDF page methods and fields MN Ink uses. Compatible releases can pass without adding their version numbers to a list.
+- Test the live PDF or map destination and PencilKit drawing without creating marks. Pause new native pen and eraser gestures in an affected pane until its checks pass.
+- Show persistent warnings in MN Ink and the bridge menu. Copy a report with version numbers and the failed check when asking for help. Install the Mac extension and bridge together. No iPad changes are needed.
+
 ## v0.5.32 — 2026-12-16 · macOS tablet fork
 
 - Restore native paged PDF handwriting on MarginNote 5.0.4. Verify the loaded page and layer before writing and request a refresh only on an idle, clean page.

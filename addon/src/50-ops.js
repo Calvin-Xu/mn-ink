@@ -193,8 +193,11 @@ function inkCommitStroke(views, m, pdfPage) {
   if (s.ps == null) delete s.ps;
   if (s.op == null) delete s.op;
   if (s.l === 'default') delete s.l;
-  if (!m.shape && !m.dash && typeof inkQueueNativeStroke === 'function' &&
-      inkQueueNativeStroke(views, s, m, pdfPage)) return s;
+  if (!m.shape && !m.dash && typeof inkQueueNativeStroke === 'function') {
+    if (inkQueueNativeStroke(views, s, m, pdfPage)) return s;
+    // Even failure to start a recovery journal must remain visible.
+    if (!s.l && INK_UI && INK_UI.nativeBridgeBuild) INK_UI.saveHealth = 'local';
+  }
   inkApply({ add: [s], remove: [] });
   inkCommit(m.shape ? '图形' : '书写');
   return s;

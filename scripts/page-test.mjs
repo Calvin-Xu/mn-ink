@@ -290,7 +290,73 @@ const harness = `<script>
     out.rightResized = bar.getBoundingClientRect().right === W - 42;
     ink.toolbarInsets({ top: shortPane.top, bottom: shortPane.bottom, right: 8 });
     out.innerPaneDock = bar.getBoundingClientRect().right === W - 8;
+    // Health alerts share the real tablet hit-test and web input paths. An
+    // unsafe destination pauses *new* native pen and eraser contacts only.
+    var reports = [], oldHealth = window.mnInkSendHealth;
+    window.mnInkSendHealth = function (code) { reports.push(code); };
+    ink.nativeViewport({ x: 0, y: 0, width: W, height: H, winWidth: W, winHeight: H });
+    var point = { u: 0.5, v: 0.5, w: W, h: H };
+    var warning = { code: 'host', versions: 'MarginNote 5.0.5 · MN Ink (test)', report: 'safe report' };
+    var host = { schema: 1, version: '5.0.5', status: 'verified' };
+    window.mnInkNativeStrokeCapability(true, true, true, 111, true, host);
+    ev('pointerdown', W/2, H/2, 'pen');
+    ink.nativeHealth(warning);
+    var alert = healthPanel.getBoundingClientRect(), copy = healthCopy.getBoundingClientRect();
+    var center = {x:copy.left + copy.width/2, y:copy.top + copy.height/2};
+    out.healthPreservesContact = !!active && window.mnInkNativeInside(center);
+    ev('pointercancel', W/2, H/2, 'pen');
+    out.healthLayout = !healthPanel.hidden && alert.top >= shortPane.top && alert.bottom <= H-shortPane.bottom &&
+      alert.right < bar.getBoundingClientRect().left && healthPanel.textContent.includes(warning.versions) &&
+      healthCopy.title === warning.report && window.mnInkNativeControl(center) === healthCopy &&
+      !window.mnInkNativeInside(center);
+    healthCopy.click();
+    ink.toolbarVisible(false);
+    ink.tabletDiagnostics(false);
+    out.healthIndependent = !healthPanel.hidden && reports[0] === 'host';
+    out.healthPaused = ['host','checking','bridge','layout','page','layer','drawing','map'].every(function (code) {
+      ink.nativeHealth({code:code});
+      ev('pointerdown', W/2, H/2, 'pen');
+      ev('pointerdown', W/2, H/2, 'mouse');
+      return !active && penId === null && window.mnInkNativeCheck(point,false) === 'native pen paused' &&
+        window.mnInkNativeCheck(point,true) === 'native pen paused';
+    });
+    ink.toolbarVisible(true);
+    tapEl(toolBtn('marker1'));
+    ev('pointerdown', W/2, H/2, 'pen');
+    window.mnInkNativeEvent('down', {x:W/2,y:H/2}, {pressure:0.7,contact:true,eraser:true}, 81);
+    out.healthMarker = !active && !eraser && penId === null;
+    tapEl(toolBtn('eraser'));
+    ev('pointerdown', W/2, H/2, 'mouse');
+    out.healthEraser = !eraser && penId === null;
+    tapEl(toolBtn('hand'));
+    ev('pointerdown', W/2, H/2, 'mouse');
+    out.healthHand = !!handDrag;
+    ev('pointerup', W/2, H/2, 'mouse');
+    tapEl(toolBtn('pen1'));
+    var oldLayers = layersInfo;
+    ink.layers({active:'custom', layers:[{id:'custom', name:'custom'}]});
+    ev('pointerdown', W/2, H/2, 'pen');
+    out.healthCustom = !!active && healthPanel.hidden;
+    ev('pointercancel', W/2, H/2, 'pen');
+    ink.layers(oldLayers);
+    out.healthReview = !healthPanel.hidden && ['save','uncertain','local'].every(function (code) {
+      ink.nativeHealth({code:code});
+      return !healthPanel.hidden && !window.mnInkNativeCheck(point,false) && !window.mnInkNativeCheck(point,true);
+    });
+    ink.nativeHealth({code:''});
+    out.healthClear = healthPanel.hidden && !window.mnInkNativeCheck(point,false) && reports.at(-1) === '';
+    window.mnInkSendHealth = oldHealth;
     ink.init({ macHost: false, prefs: { barTop: false }, surface: 'map', surfaces: { map: true, doc: true } });
+    ink.nativeHealth(warning);
+    out.healthMacOnly = healthPanel.hidden;
+  });
+  later(30, function () {
+    var copy = __sent.filter(function (m) { return m.t === 'copyNativeHealth'; });
+    out.healthCopy = copy.length === 1 && Object.keys(copy[0]).length === 1;
+    out.healthHost = __sent.some(function (m) {
+      return m.t === 'nativeStrokeCapability' && m.enabled && m.nativeDelta && m.nativeErase && m.nativeCompare &&
+        m.canonicalLimit === 111 && m.host && m.host.status === 'verified';
+    });
   });
   later(50, function () { stroke([[300, 300], [320, 310], [340, 330], [360, 320], [380, 300], [400, 310]]); });
   // 2. user's √ (auto-tidied)
@@ -873,6 +939,9 @@ if (shot) {
       assert.equal(result[key], true, key);
     }
     assert.equal(result.quietOnOpen && result.debugVisible && result.quietAfterDebug, true);
+    for (const key of ['healthPreservesContact','healthLayout','healthIndependent','healthPaused','healthMarker','healthEraser',
+      'healthHand','healthCustom','healthReview','healthClear','healthMacOnly','healthCopy','healthHost'])
+      assert.equal(result[key], true, key);
     assert.equal(result.afterInvert, 'pen1');
     assert.equal(result.tabletErases, 6);
     assert.equal(result.toolbarErased, true);
